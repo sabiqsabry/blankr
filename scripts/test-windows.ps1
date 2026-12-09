@@ -36,7 +36,16 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 # A window of the test's own that appears without becoming the program in front. The panel
 # closes when another program comes to the front (on purpose), so the plain colors the
 # tests put behind it must not take the front themselves.
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @"
+# PowerShell 7 compiles against exactly the assemblies it is given, so name every one the
+# class touches by its file: Form lives in one, Component and CreateParams in others.
+$runtimeFolder = Split-Path ([object].Assembly.Location)
+$quietReferences = @(
+    [System.Windows.Forms.Form], [System.ComponentModel.Component], [System.Windows.Forms.CreateParams],
+    [System.ComponentModel.IComponent], [System.Drawing.Point], [object]
+) | ForEach-Object { $_.Assembly.Location } | Sort-Object -Unique
+$quietReferences += Get-ChildItem $runtimeFolder -Filter "System.Runtime.dll" | ForEach-Object FullName
+$quietReferences += Get-ChildItem $runtimeFolder -Filter "netstandard.dll" | ForEach-Object FullName
+Add-Type -ReferencedAssemblies $quietReferences -TypeDefinition @"
 using System.Windows.Forms;
 public class QuietForm : Form {
     protected override bool ShowWithoutActivation { get { return true; } }
