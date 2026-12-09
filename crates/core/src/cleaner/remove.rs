@@ -324,14 +324,18 @@ mod tests {
     }
 
     /// Fails every request in a way the test chooses.
+    #[cfg(unix)]
     struct Failing(RemoveError);
 
+    #[cfg(unix)]
     impl Remover for Failing {
         fn trash(&self, _: &Path) -> Result<(), RemoveError> {
             Err(self.0.clone())
         }
     }
 
+    // The error numbers and the macOS rules it checks exist only on Unix.
+    #[cfg(unix)]
     #[test]
     fn failures_carry_their_class_size_and_action() {
         let (tree, policy, _) = setup("remove-classes");
