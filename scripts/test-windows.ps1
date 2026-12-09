@@ -33,6 +33,24 @@ param(
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
+# A window of the test's own that appears without becoming the program in front. The panel
+# closes when another program comes to the front (on purpose), so the plain colors the
+# tests put behind it must not take the front themselves.
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @"
+using System.Windows.Forms;
+public class QuietForm : Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get {
+            CreateParams parameters = base.CreateParams;
+            // No activation, and no entry among the programs.
+            parameters.ExStyle |= 0x08000000 | 0x00000080;
+            return parameters;
+        }
+    }
+}
+"@
+
 Add-Type -IgnoreWarnings -TypeDefinition @"
 using System;
 using System.Collections.Generic;
@@ -404,7 +422,7 @@ function Lower([IntPtr] $window) { [Native]::SetWindowPos($window, [IntPtr](-2),
 
 # A plain window over the whole screen, with the window under test in front of it.
 function Open-Backdrop([IntPtr] $window, [string] $color) {
-    $backdrop = [System.Windows.Forms.Form]::new()
+    $backdrop = [QuietForm]::new()
     $backdrop.FormBorderStyle = "None"
     $backdrop.StartPosition = "Manual"
     $backdrop.ShowInTaskbar = $false
@@ -421,6 +439,15 @@ function Close-Backdrop($backdrop, [IntPtr] $window) {
     $backdrop.Close()
     $backdrop.Dispose()
     Lower $window
+}
+
+# A point on the bare desktop, if some part of it shows.
+function Desktop-Point {
+    foreach ($y in 20, 120, 240, 360) {
+        foreach ($x in 20, 140, 320, 520) {
+            if ([Native]::ClassAt($x, $y) -in "Progman", "WorkerW") { return @($x, $y) }
+        }
+    }
 }
 
 # Places that should all be one solid color.
@@ -599,7 +626,7 @@ function Frame-Color([string] $video, [double] $at, [double] $x, [double] $y) {
 
 # The whole screen red above its middle and blue below, in front of everything.
 function Open-Halves {
-    $form = [System.Windows.Forms.Form]::new()
+    $form = [QuietForm]::new()
     $form.FormBorderStyle = "None"
     $form.StartPosition = "Manual"
     $form.ShowInTaskbar = $false
@@ -769,11 +796,17 @@ try {
     try {
         Write-Host "Tabs and System Monitor"
         Panel-Send "showPanel" "notes"
-        $tabNames = "Quick Notes", "Clipboard History", "System Monitor", "Recorder", "Other"
+        $tabNames = "Quick Notes", "Clipboard History", "Recorder", "System Monitor", "App Manager", "Cleaner", "Other"
         $tabs = @(foreach ($name in $tabNames) { Button-Named $window $name })
-        Check ($tabs.Count -eq 5) "the panel has five tabs"
+        Check ($tabs.Count -eq 7) "the panel has seven tabs"
         $lefts = @($tabs | ForEach-Object { $_.Area.Left })
         Check (($lefts -join ",") -eq (($lefts | Sort-Object) -join ",")) "in order: $($tabNames -join ', ')"
+        Press $window "App Manager"
+        Check (@(Parts $window | Where-Object { $_.Text -ceq "Quit Apps on Close" }).Count -ge 1) `
+            "the App Manager tab opens and shows its page"
+        Press $window "Cleaner"
+        Check (@(Parts $window | Where-Object { $_.Text -ceq "Clutter" }).Count -ge 1) `
+            "the Cleaner tab opens and shows its page"
         foreach ($theme in "dark", "light") {
             Panel-Send "testTheme" $theme
             Press $window "Quick Notes"
@@ -794,6 +827,10 @@ try {
             }
             Press $window "Recorder"
             Window-Shot $window "panel-tab-recorder-$theme"
+            Press $window "App Manager"
+            Window-Shot $window "panel-tab-apps-$theme"
+            Press $window "Cleaner"
+            Window-Shot $window "panel-tab-cleaner-$theme"
             Press $window "Other"
             Window-Shot $window "panel-tab-other-$theme"
         }
@@ -891,13 +928,6 @@ try {
         Check ([Native]::IsWindowVisible($window)) "a click on the panel leaves it open"
         Lower $window
 
-        function Desktop-Point {
-            foreach ($y in 20, 120, 240, 360) {
-                foreach ($x in 20, 140, 320, 520) {
-                    if ([Native]::ClassAt($x, $y) -in "Progman", "WorkerW") { return @($x, $y) }
-                }
-            }
-        }
         $desktop = @(Desktop-Point)
         if ($desktop.Count -ne 2) {
             (New-Object -ComObject Shell.Application).MinimizeAll()
@@ -907,10 +937,25 @@ try {
         }
         if ($desktop.Count -eq 2) {
             [Native]::Click($desktop[0], $desktop[1]) | Out-Null
-            Rest 1.5
-            Check ([Native]::IsWindowVisible($window)) "a click on the desktop leaves it open"
+            Check (Wait-For { -not [Native]::IsWindowVisible($window) } 6) "a click on the desktop closes it"
         } else {
             Note "no bare desktop could be found to click"
+        }
+
+        # Another program coming to the front closes it too.
+        Panel-Send "showPanel" "other"
+        Rest 1
+        $other = [System.Windows.Forms.Form]::new()
+        try {
+            $other.StartPosition = "Manual"
+            $other.ShowInTaskbar = $false
+            $other.Bounds = [System.Drawing.Rectangle]::new(0, 0, 200, 120)
+            $other.Show()
+            [Native]::SetForegroundWindow($other.Handle) | Out-Null
+            Check (Wait-For { -not [Native]::IsWindowVisible($window) } 6) "switching to another program closes it"
+        } finally {
+            $other.Close()
+            $other.Dispose()
         }
 
         $taskbar = Window "Shell_TrayWnd"
@@ -1134,6 +1179,18 @@ try {
         $paused.Stop()
         Press $window "Resume"
         Check (Wait-For { [bool](Button-Named $indicator "Pause") } 5) "and it can be resumed from there"
+        # Closing the panel by clicking away must not stop what is being recorded.
+        $away = @(Desktop-Point)
+        if ($away.Count -eq 2) {
+            [Native]::Click($away[0], $away[1]) | Out-Null
+            Check (Wait-For { -not [Native]::IsWindowVisible($window) } 6) "a click away closes the panel while recording"
+            Rest 1
+            Check ([Native]::Shown("Blankr.Indicator") -ne [IntPtr]::Zero) "but the recording carries on"
+            Panel-Send "showPanel" "recorder"
+            Check ([bool](Button-Named $window "Stop")) "and the panel shows it still recording"
+        } else {
+            Note "no bare desktop could be found; closing while recording was not checked"
+        }
         Rest 1.5
         $whole.Stop()
         Press $window "Stop"
