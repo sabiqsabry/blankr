@@ -195,6 +195,8 @@ pub fn find_leftovers(
             let size = measure(&path, cancel);
             skipped.inside |= size.denied;
             let class = location.class();
+            // Shared folders need the password; so does anything somebody else owns.
+            let locked = location.locked() || policy.owned_by_other(&path);
             found.push(Found {
                 path,
                 name,
@@ -202,7 +204,7 @@ pub fn find_leftovers(
                 class,
                 size: size.bytes,
                 selected: class.selected_by_default(),
-                locked: location.locked(),
+                locked,
             });
         }
     }

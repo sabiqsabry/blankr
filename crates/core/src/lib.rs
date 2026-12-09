@@ -9,6 +9,7 @@ pub mod highlight;
 pub mod kind;
 pub mod mark;
 pub mod markdown;
+pub mod memory;
 pub mod naming;
 pub mod rtf;
 pub mod session;

@@ -11,6 +11,7 @@
 //! What is decided (grouping, ordering, wording) lives in `blankr_core::apps`; `read.rs`
 //! reads Windows.
 
+mod memory;
 mod read;
 
 use std::cell::{Cell, RefCell};
@@ -18,6 +19,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use blankr_core::apps::{Entry, Order, format_percent, format_size, percent, sort};
+use blankr_core::memory::windows_figures;
 use blankr_core::theme::{IDLE_TAB, Rgba, SECONDARY_TEXT, TEXT, rgb};
 use blankr_ui::win::windows::Win32::Foundation::{HWND, RECT};
 use blankr_ui::win::windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
@@ -52,6 +54,9 @@ struct State {
     timer: Cell<Option<usize>>,
     /// What the page shows now, so an unchanged page is not rebuilt.
     shown: RefCell<String>,
+    /// The Memory card: the latest reading, and whether it is open (kept while running).
+    memory: Cell<Option<blankr_core::memory::Figures>>,
+    memory_open: Cell<bool>,
 }
 
 pub struct AppsView {
@@ -71,6 +76,8 @@ impl AppsView {
             icons: RefCell::default(),
             timer: Cell::new(None),
             shown: RefCell::default(),
+            memory: Cell::new(None),
+            memory_open: Cell::new(false),
         });
         AppsView { page, state }
     }
@@ -153,7 +160,17 @@ impl State {
         }
         // Only what can be seen decides whether the page is built again.
         let total = self.total.get();
+        self.memory.set(memory::read().map(|raw| windows_figures(&raw)));
         let mut signature = format!("{:?}|{}", self.order.get(), self.scale.get());
+        // What the card shows decides whether the page is built again.
+        if let Some(f) = self.memory.get() {
+            let size = |b: u64| blankr_monitor::format::bytes(b as f64, blankr_monitor::format::MEMORY);
+            signature.push_str(&f.summary(&size));
+            if self.memory_open.get() {
+                signature.push_str(&format!("{:?}", f.rows(&size)));
+            }
+        }
+        signature.push_str(&self.memory_open.get().to_string());
         for a in self.apps.borrow().iter() {
             signature.push_str(&format!("|{}:{}:{}", a.key, format_percent(percent(a.memory, total)), a.pids.len()));
         }
@@ -248,6 +265,16 @@ impl State {
         let menu = Dropdown { name: "Order", choices, selected: self.order.get().index() as usize, wash: || plain() };
         c.dropdown(menu, c.width() - MARGIN - 170.0, 170.0, move |i| me.next_order(Order::from_index(i as u32)));
         c.y += 32.0;
+
+        if let Some(f) = self.memory.get() {
+            let me = self.clone();
+            let toggle = Rc::new(move || {
+                me.memory_open.set(!me.memory_open.get());
+                me.refresh(true);
+            });
+            memory::fill(c, &f, self.memory_open.get(), wash, toggle);
+            c.y += 5.0;
+        }
 
         let scale = c.scale;
         let shared = Rc::new(Cell::new(scale));

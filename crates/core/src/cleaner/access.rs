@@ -105,7 +105,9 @@ impl Reason {
                 "Windows needs administrator rights for it. Use the program's own uninstaller, or run as administrator."
                     .to_owned()
             }
-            (Reason::SystemProtected, Os::Mac) => "Protected by macOS. It can't be removed from here.".to_owned(),
+            (Reason::SystemProtected, Os::Mac) => {
+                "Protected by macOS, or locked. It can't be removed from here.".to_owned()
+            }
             (Reason::SystemProtected, Os::Windows) => "Windows protects it. It can't be removed from here.".to_owned(),
             (Reason::InUse, _) => "It is in use. Quit the app that uses it, then try again.".to_owned(),
             (Reason::Gone, _) => "It was already gone.".to_owned(),

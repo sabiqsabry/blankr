@@ -6,7 +6,7 @@ use std::ffi::c_void;
 
 #[cfg(test)]
 use blankr_core::apps::format_size;
-use blankr_core::apps::{Proc, Root, group, inside, is_essential, owners};
+use blankr_core::apps::{Proc, Root, STATUS_LAYER, group, inside, is_essential, is_window, owners};
 use blankr_ui::mac::ns;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -14,11 +14,6 @@ use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorks
 use objc2_core_foundation::CFArray;
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSProcessInfo, NSString};
-
-/// A window smaller than this either way is a helper, not something to look at.
-const SMALLEST: f64 = 32.0;
-/// The layer of menu bar items.
-const STATUS_LAYER: i64 = 25;
 
 /// An app the user can see in the Dock.
 pub struct Running {
@@ -160,15 +155,93 @@ pub struct Windows {
     pub normal: u32,
     /// It has an item in the menu bar.
     pub status_item: bool,
+    /// Fully transparent windows of normal size, which some apps keep for good.
+    pub invisible: u32,
 }
 
 fn number(dict: &NSDictionary<NSString, AnyObject>, key: &NSString) -> Option<f64> {
     dict.objectForKey(key)?.downcast_ref::<NSNumber>().map(NSNumber::doubleValue)
 }
 
-/// Windows by owner, from the window server. Reading the owner, layer and size needs no
-/// permission (only window titles do, and these are not read).
-pub fn windows() -> HashMap<i32, Windows> {
+thread_local! {
+    /// Which app's folder each window-owning process lives in, found once per process.
+    static OWNERS: std::cell::RefCell<HashMap<i32, String>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// The app each window owner belongs to. Windows belong to the process that made them,
+/// which for browsers and Electron apps is a helper inside the app's folder, not the app.
+fn app_of(owner: i32, pids: &HashMap<i32, usize>, bundles: &[String]) -> Option<usize> {
+    if let Some(&i) = pids.get(&owner) {
+        return Some(i);
+    }
+    let path = OWNERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 4000 {
+            cache.clear();
+        }
+        cache.entry(owner).or_insert_with(|| path_of(owner)).clone()
+    });
+    bundles.iter().position(|b| inside(&path, b))
+}
+
+type SpacesFn = unsafe extern "C" fn(i32, i32, *const c_void) -> *const c_void;
+type ConnectionFn = unsafe extern "C" fn() -> i32;
+type ActiveFn = unsafe extern "C" fn(i32) -> i64;
+
+/// The window server's own question "which desktops is this window on?", looked up by name
+/// when needed. It is not in the public headers, but every window manager on the Mac relies
+/// on it. A window that is not on screen is a real one only if it lives on a desktop other
+/// than the one in view (or another display's). Windows an app has closed but still holds
+/// are on no desktop, or on the one in view without being shown: ordered out, which is
+/// also what a hidden or minimised window looks like, and those Accessibility covers.
+/// Without these functions (a future macOS) every window that is not on screen is assumed to
+/// be a real one on another desktop, which only ever makes the watcher more careful.
+fn on_another_desktop() -> Option<impl Fn(i64) -> bool> {
+    // SAFETY: looks up three symbols by name; a missing one gives null.
+    let (spaces, connection, active) = unsafe {
+        (
+            libc::dlsym(libc::RTLD_DEFAULT, c"CGSCopySpacesForWindows".as_ptr()),
+            libc::dlsym(libc::RTLD_DEFAULT, c"CGSMainConnectionID".as_ptr()),
+            libc::dlsym(libc::RTLD_DEFAULT, c"CGSGetActiveSpace".as_ptr()),
+        )
+    };
+    if spaces.is_null() || connection.is_null() || active.is_null() {
+        return None;
+    }
+    // SAFETY: the signatures of these functions as every user of them declares them.
+    let (spaces, connection, active): (SpacesFn, ConnectionFn, ActiveFn) = unsafe {
+        (
+            std::mem::transmute::<*mut c_void, SpacesFn>(spaces),
+            std::mem::transmute::<*mut c_void, ConnectionFn>(connection),
+            std::mem::transmute::<*mut c_void, ActiveFn>(active),
+        )
+    };
+    // SAFETY: plain calls with no arguments to keep.
+    let (connection, in_view) = unsafe {
+        let c = connection();
+        (c, active(c))
+    };
+    Some(move |number: i64| {
+        let list = NSArray::from_retained_slice(&[NSNumber::new_i64(number)]);
+        // SAFETY: "all desktops" is mask 7; the list is a CFArray of one number. The result
+        // is a new CFArray of numbers, which `Retained` releases.
+        unsafe {
+            let found = spaces(connection, 7, Retained::as_ptr(&list).cast());
+            if found.is_null() {
+                return true;
+            }
+            let found: Retained<NSArray<AnyObject>> = Retained::from_raw(found as *mut NSArray<AnyObject>).unwrap();
+            let ids: Vec<i64> =
+                found.iter().filter_map(|v| v.downcast_ref::<NSNumber>().map(NSNumber::longLongValue)).collect();
+            !ids.is_empty() && !ids.contains(&in_view)
+        }
+    })
+}
+
+/// Windows by app, from the window server's full list. Reading the owner, layer, size and
+/// transparency needs no permission (only window titles do, and these are not read).
+/// `is_window` leaves out the helper windows that make the raw count useless.
+pub fn windows(apps: &[Running]) -> HashMap<i32, Windows> {
     let mut out: HashMap<i32, Windows> = HashMap::new();
     // The whole list, not only what is on screen.
     let Some(list) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionAll, 0) else { return out };
@@ -177,22 +250,38 @@ pub fn windows() -> HashMap<i32, Windows> {
     let (owner, layer, alpha, bounds) =
         (ns("kCGWindowOwnerPID"), ns("kCGWindowLayer"), ns("kCGWindowAlpha"), ns("kCGWindowBounds"));
     let (width, height) = (ns("Width"), ns("Height"));
+    let (number_key, on_screen) = (ns("kCGWindowNumber"), ns("kCGWindowIsOnscreen"));
+    let lives = on_another_desktop();
+    let pids: HashMap<i32, usize> = apps.iter().enumerate().map(|(i, a)| (a.pid, i)).collect();
+    let bundles: Vec<String> = apps.iter().map(|a| a.bundle.clone()).collect();
     for window in list.iter() {
-        let (Some(pid), Some(layer)) = (number(&window, &owner), number(&window, &layer)) else { continue };
-        let entry = out.entry(pid as i32).or_default();
+        let (Some(owner), Some(layer)) = (number(&window, &owner), number(&window, &layer)) else { continue };
+        let Some(app) = app_of(owner as i32, &pids, &bundles) else { continue };
+        let entry = out.entry(apps[app].pid).or_default();
         if layer as i64 == STATUS_LAYER {
             entry.status_item = true;
         }
-        if layer as i64 != 0 || number(&window, &alpha).is_some_and(|a| a <= 0.0) {
-            continue;
-        }
+        let alpha = number(&window, &alpha).unwrap_or(1.0);
         let size = window.objectForKey(&bounds).and_then(|b| {
             let b = b.downcast_ref::<NSDictionary>()?;
             let b: &NSDictionary<NSString, AnyObject> = unsafe { &*(b as *const NSDictionary).cast() };
             Some((number(b, &width)?, number(b, &height)?))
         });
-        if size.is_none_or(|(w, h)| w >= SMALLEST && h >= SMALLEST) {
-            entry.normal += 1;
+        if alpha <= 0.0 && size.is_some_and(|(w, h)| is_window(layer as i64, 1.0, w, h)) {
+            entry.invisible += 1;
+        }
+        if size.is_some_and(|(w, h)| is_window(layer as i64, alpha, w, h)) {
+            let shown = window
+                .objectForKey(&on_screen)
+                .is_some_and(|v| v.downcast_ref::<NSNumber>().is_some_and(NSNumber::boolValue));
+            let real = shown
+                || match (&lives, number(&window, &number_key)) {
+                    (Some(lives), Some(number)) => lives(number as i64),
+                    _ => true,
+                };
+            if real {
+                entry.normal += 1;
+            }
         }
     }
     out
@@ -214,6 +303,6 @@ mod tests {
         for item in &items {
             eprintln!("{} {} {} procs", item.app.name, format_size(item.memory), item.processes);
         }
-        let _ = windows();
+        let _ = windows(&running());
     }
 }

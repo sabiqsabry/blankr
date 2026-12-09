@@ -6,10 +6,19 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use blankr_core::cleaner::{Policy, RemoveError, Remover, removal_arguments, split_command};
+use blankr_core::cleaner::winelevate::{
+    self, Answer, Job, Launch, MAX_FILE_BYTES, MAX_ITEMS, REQUEST_FILE, RESULT_FILE, Roots,
+};
+use blankr_core::cleaner::{Failure, Policy, RemoveError, Remover, Request, removal_arguments, split_command};
 use blankr_ui::product;
-use blankr_ui::win::wide;
-use blankr_ui::win::windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use blankr_ui::win::windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
+};
+use blankr_ui::win::windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use blankr_ui::win::windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use blankr_ui::win::windows::Win32::Storage::FileSystem::CreateDirectoryW;
 use blankr_ui::win::windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -23,8 +32,9 @@ use blankr_ui::win::windows::Win32::UI::Shell::{
     IShellItem, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
     SHERB_NOSOUND, SHEmptyRecycleBinW, SHQUERYRBINFO, SHQueryRecycleBinW, ShellExecuteExW,
 };
-use blankr_ui::win::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use blankr_ui::win::windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 use blankr_ui::win::windows::core::{PCWSTR, PWSTR, w};
+use blankr_ui::win::{data_directory, wide};
 
 /// A program the registry says is installed.
 #[derive(Debug, Clone)]
@@ -232,11 +242,15 @@ pub fn temp() -> Option<PathBuf> {
     Some(std::env::temp_dir()).filter(|p| p.is_absolute())
 }
 
+/// The names of this program's own data, which the Cleaner never touches.
+pub fn own_names() -> [&'static str; 5] {
+    let mine = product();
+    [mine.folder, mine.name, mine.id, mine.companion.name, mine.companion.id]
+}
+
 /// The gate for this user and this program.
 pub fn policy() -> Option<Policy> {
-    let mine = product();
-    let own = [mine.folder, mine.name, mine.id, mine.companion.name, mine.companion.id];
-    Policy::windows(&roaming()?, &local()?, temp().as_deref(), &own)
+    Policy::windows(&roaming()?, &local()?, temp().as_deref(), &own_names())
 }
 
 /// The size and number of items in the Recycle Bin, if Windows says.
@@ -321,4 +335,116 @@ impl Remover for Recycler {
         }
         Ok(())
     }
+}
+
+// Removing with administrator rights. See `blankr_core::cleaner::winelevate` for the plan:
+// this program starts itself again with the `runas` verb, so Windows shows the UAC prompt
+// and handles every credential. Nothing here sees or stores one.
+
+/// The run's folder may be written only by the user who makes it, the administrators and the
+/// system (`OW` is "owner rights"). Nothing is inherited from the folder above.
+fn make_private_folder(path: &Path) -> Result<(), String> {
+    let access = w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)");
+    let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    // SAFETY: the descriptor is made by the system, used for one call and freed below.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(access, SDDL_REVISION_1, &mut descriptor, None)
+            .map_err(|e| e.message())?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            ..Default::default()
+        };
+        let name = wide(&path.to_string_lossy());
+        let made = CreateDirectoryW(PCWSTR(name.as_ptr()), Some(&attributes));
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        made.map_err(|e| e.message())
+    }
+}
+
+/// Run folders left behind by a crash. (Only folders named like a token are touched.)
+fn sweep(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    for entry in entries.flatten() {
+        if winelevate::valid_nonce(&entry.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Asks Windows for administrator rights once, for all of `items`, and has them moved to the
+/// Recycle Bin. Returns how it went and, if the administrator step wrote one, its answer.
+/// The caller decides what is removed by looking at the disk.
+pub fn remove_as_administrator(items: &[Failure]) -> (Launch, Option<Answer>) {
+    match run_administrator_step(items) {
+        Ok(done) => done,
+        Err(message) => (Launch::Unavailable(message), None),
+    }
+}
+
+fn run_administrator_step(items: &[Failure]) -> Result<(Launch, Option<Answer>), String> {
+    let folders = "The Cleaner couldn't find your AppData folders, so it did nothing.";
+    let roots = Roots { roaming: roaming().ok_or(folders)?, local: local().ok_or(folders)?, temp: temp() };
+    let nonce = winelevate::new_nonce();
+    let requests = items
+        .iter()
+        .take(MAX_ITEMS)
+        .map(|f| Request { path: f.path.clone(), size: f.size, action: f.action })
+        .collect();
+    let text = winelevate::encode_request(&Job { nonce: nonce.clone(), roots, items: requests })?;
+    let base = data_directory().join("elevated");
+    sweep(&base);
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let folder = base.join(&nonce);
+    let arguments = winelevate::arguments(&folder, &nonce)?;
+    make_private_folder(&folder)?;
+    let result = step_in(&folder, &arguments, &nonce, &text);
+    // The files are not needed again, whatever happened.
+    let _ = std::fs::remove_dir_all(&folder);
+    result
+}
+
+fn step_in(folder: &Path, arguments: &str, nonce: &str, request: &str) -> Result<(Launch, Option<Answer>), String> {
+    std::fs::write(folder.join(REQUEST_FILE), request).map_err(|e| e.to_string())?;
+    // Made here, so that it belongs to the user and the user can read it afterwards.
+    std::fs::File::create(folder.join(RESULT_FILE)).map_err(|e| e.to_string())?;
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (verb, file, parameters) = (wide("runas"), wide(&program.to_string_lossy()), wide(arguments));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: `info` and the strings it points to outlive the call.
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        // "The operation was canceled by the user": nothing happened.
+        if win32_code(error.code().0) == Some(ERROR_CANCELLED.0 as i32) {
+            return Ok((Launch::Declined, None));
+        }
+        return Err(format!(
+            "Windows did not start the administrator step ({}). There may be no administrator account here, or a rule may forbid it.",
+            error.message().trim()
+        ));
+    }
+    if info.hProcess.is_invalid() {
+        return Err("Windows did not say that the administrator step started.".to_owned());
+    }
+    wait_for(info.hProcess.0 as isize, ADMINISTRATOR_SECONDS);
+    let answer = read_answer(&folder.join(RESULT_FILE), nonce);
+    Ok((Launch::Finished, answer))
+}
+
+/// How long to wait for the administrator step, at most.
+const ADMINISTRATOR_SECONDS: u32 = 10 * 60;
+
+fn read_answer(path: &Path, nonce: &str) -> Option<Answer> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size == 0 || size > MAX_FILE_BYTES {
+        return None;
+    }
+    winelevate::decode_answer(&std::fs::read_to_string(path).ok()?, nonce).ok()
 }

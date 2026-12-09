@@ -46,8 +46,6 @@
 	<string>blankr. uses the microphone only while you record audio.</string>
 	<key>NSDesktopFolderUsageDescription</key>
 	<string>blankr. saves your recordings to the Desktop and opens the files you choose there.</string>
-	<key>NSAppleEventsUsageDescription</key>
-	<string>blankr. asks Finder to move items to the Trash when removing them needs your administrator password.</string>
 	<key>NSPasteboardUsageDescription</key>
 	<string>blankr. keeps the clipboard history you switch on, on this Mac only.</string>
 	<key>CFBundleDocumentTypes</key>

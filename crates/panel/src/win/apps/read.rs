@@ -45,7 +45,7 @@ pub fn total_memory() -> u64 {
     unsafe { if GlobalMemoryStatusEx(&mut status).is_ok() { status.ullTotalPhys } else { 0 } }
 }
 
-fn processes() -> Vec<(u32, u32, String)> {
+pub(super) fn processes() -> Vec<(u32, u32, String)> {
     let mut out = Vec::new();
     // SAFETY: a snapshot used only inside this block and closed at its end.
     unsafe {
@@ -63,7 +63,10 @@ fn processes() -> Vec<(u32, u32, String)> {
     out
 }
 
-fn open(pid: u32, rights: blankr_ui::win::windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS) -> Option<HANDLE> {
+pub(super) fn open(
+    pid: u32,
+    rights: blankr_ui::win::windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS,
+) -> Option<HANDLE> {
     // SAFETY: opening a process by number; failure is an ordinary answer.
     unsafe { OpenProcess(rights, false, pid).ok() }
 }

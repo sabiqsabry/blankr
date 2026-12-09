@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use blankr_core::cleaner::{
-    Access, AppIdentity, DiskReader, ElevationError, Elevator, PENDING_FILE, Policy, RemoveError, Remover, RunningApp,
-    finder_arguments, full_disk_access, parse_failure, plausible_mac_temp,
+    Access, AdminElevator, AppIdentity, DiskReader, ElevationError, Elevator, PENDING_FILE, Policy, Refused,
+    RemoveError, Remover, RunningApp, current_uid, full_disk_access, plausible_mac_temp,
 };
 use blankr_ui::mac::{app_id, bundle_id, ns};
 use blankr_ui::product;
@@ -48,6 +48,11 @@ pub fn home() -> PathBuf {
 /// The per-user temporary folder (`confstr(_CS_DARWIN_USER_TEMP_DIR)`), if it is the
 /// kind of place that is safe to look in.
 pub fn user_temp() -> Option<PathBuf> {
+    // Test builds look in a made-up folder, never in the real one.
+    #[cfg(feature = "test-hooks")]
+    if let Ok(folder) = std::env::var("BLANKR_TEST_TEMP") {
+        return Some(PathBuf::from(folder));
+    }
     unsafe extern "C" {
         fn confstr(name: i32, buffer: *mut c_char, length: usize) -> usize;
     }
@@ -119,7 +124,14 @@ fn is_app(path: &Path) -> bool {
 pub fn list_apps(home: &Path, cancel: &AtomicBool) -> (Vec<AppInfo>, Vec<String>) {
     let mut apps = Vec::new();
     let mut ids = Vec::new();
-    for root in [PathBuf::from("/Applications"), home.join("Applications")] {
+    #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
+    let mut roots = vec![PathBuf::from("/Applications"), home.join("Applications")];
+    // Test builds list only the made-up home's apps, never the real /Applications.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("BLANKR_TEST_HOME_APPS_ONLY").is_some() {
+        roots.remove(0);
+    }
+    for root in roots {
         let Ok(entries) = fs::read_dir(&root) else { continue };
         for entry in entries.flatten() {
             if cancel.load(Ordering::Relaxed) {
@@ -233,6 +245,11 @@ impl Remover for Trasher {
 /// named by `BLANKR_TEST_FDA_FILE` exists, which stands for access having been granted).
 #[cfg(feature = "test-hooks")]
 fn test_failure(path: &Path) -> Option<RemoveError> {
+    if std::env::var_os("BLANKR_TEST_LOCKED").is_some()
+        && path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("locked"))
+    {
+        return Some(RemoveError::with_errno(Some(13), "Permission denied"));
+    }
     let errno: i32 = std::env::var("BLANKR_TEST_REMOVE_ERRNO").ok()?.parse().ok()?;
     let granted = std::env::var("BLANKR_TEST_FDA_FILE").is_ok_and(|f| Path::new(&f).exists());
     (!granted && path.to_string_lossy().contains("/Containers/"))
@@ -306,38 +323,48 @@ pub fn pending_file() -> PathBuf {
     blankr_ui::mac::data_directory().join(PENDING_FILE)
 }
 
-// The administrator's password, through Finder
+// The administrator's password, through the system's own dialog
 
-/// Asks Finder, with `osascript`, to move items to the Trash. Finder asks macOS for the
-/// password itself (one dialog for the batch). Nothing runs with extra rights here.
-pub struct FinderElevator;
+/// Asks macOS (through `osascript`, `do shell script ... with administrator privileges`) to
+/// move items to the Trash with the administrator's rights. The dialog is the system's: this
+/// program never sees the password. What runs with the rights is the fixed script in
+/// `blankr_core::cleaner::ROOT_SCRIPT`.
+pub struct AdminPrompt;
 
-impl Elevator for FinderElevator {
-    fn trash_with_password(&self, paths: &[PathBuf]) -> Result<(), ElevationError> {
+impl AdminPrompt {
+    pub fn new() -> AdminPrompt {
+        AdminPrompt
+    }
+}
+
+impl Elevator for AdminPrompt {
+    fn trash_with_password(&self, paths: &[PathBuf]) -> Result<Refused, ElevationError> {
         #[cfg(feature = "test-hooks")]
         if let Ok(answer) = std::env::var("BLANKR_TEST_ELEVATE") {
             return test_elevation(&answer, paths);
         }
-        let arguments = finder_arguments(paths).map_err(ElevationError::Failed)?;
-        let output = std::process::Command::new("/usr/bin/osascript")
-            .args(arguments)
-            // So that names with accents are read as they are written.
-            .env("LC_ALL", "en_US.UTF-8")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| ElevationError::Failed(e.to_string()))?;
-        if output.status.success() { Ok(()) } else { Err(parse_failure(&String::from_utf8_lossy(&output.stderr))) }
+        let uid = current_uid().ok_or_else(|| ElevationError::Failed("The user can't be found.".to_owned()))?;
+        // SAFETY: getegid takes no arguments, cannot fail and touches no memory.
+        let gid = unsafe { libc::getegid() };
+        let sentence = format!(
+            "{} wants to move items that belong to another user or the administrator to the Trash.",
+            product().name
+        );
+        AdminElevator::new(&home(), (uid, gid), &sentence).trash_with_password(paths)
     }
 }
 
-/// Test builds only: `BLANKR_TEST_ELEVATE=decline|deny|fail|move` stands in for Finder. `move`
-/// moves the items into the folder named by `BLANKR_TEST_TRASH`, as Finder would.
+/// Test builds only: `BLANKR_TEST_ELEVATE=decline|fail|move` stands in for the system's
+/// dialog. `move` moves the items into the folder named by `BLANKR_TEST_TRASH`, as the real
+/// thing would.
 #[cfg(feature = "test-hooks")]
-fn test_elevation(answer: &str, paths: &[PathBuf]) -> Result<(), ElevationError> {
+fn test_elevation(answer: &str, paths: &[PathBuf]) -> Result<Refused, ElevationError> {
     eprintln!("test: would ask for the password for {} item(s)", paths.len());
+    if std::env::var_os("BLANKR_TEST_SLOW").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
     match answer {
         "decline" => Err(ElevationError::Declined),
-        "deny" => Err(ElevationError::AutomationDenied),
         "move" => {
             let trash = PathBuf::from(std::env::var("BLANKR_TEST_TRASH").unwrap_or_default());
             let _ = fs::create_dir_all(&trash);
@@ -350,7 +377,7 @@ fn test_elevation(answer: &str, paths: &[PathBuf]) -> Result<(), ElevationError>
                     let _ = fs::rename(path, target);
                 }
             }
-            Ok(())
+            Ok(Refused::new())
         }
         _ => Err(ElevationError::Failed("Test failure.".to_owned())),
     }

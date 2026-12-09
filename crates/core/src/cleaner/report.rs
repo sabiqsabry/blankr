@@ -49,7 +49,7 @@ pub fn confirm_apps(found: &[Found], bin: &str) -> (String, String) {
     let locked = chosen.iter().filter(|f| f.locked).count();
     if locked > 0 {
         text.push_str(&format!(
-            "\n\nYour administrator password will be asked once for the {} marked with a lock.",
+            "\n\nmacOS will ask for your Mac password (or Touch ID) once, for the {} marked with a lock. This program never sees it.",
             plural(locked, "item", "items")
         ));
     }
@@ -92,6 +92,23 @@ pub fn confirm_clutter(scan: &Scan, bin: &str) -> (String, String) {
             "\n\u{2022} {bin}: {} ({}) will be deleted for good. This cannot be undone.",
             plural(totals.delete_count, "item", "items"),
             format_size(totals.delete_bytes)
+        ));
+    }
+    let (locked, _) = scan.selected_locked();
+    if locked > 0 {
+        text.push_str(&format!(
+            "\n\nmacOS will ask for your Mac password (or Touch ID) once, for the {} marked with a lock. This program never sees it.",
+            plural(locked, "item", "items")
+        ));
+    }
+    let stuck = scan.unremovable();
+    if stuck > 0 {
+        text.push_str(&format!(
+            "\n\n{} in the {bin} belong{} to another user and {} not ticked. Finder can empty {} and ask for your password.",
+            plural(stuck, "item", "items"),
+            if stuck == 1 { "s" } else { "" },
+            if stuck == 1 { "is" } else { "are" },
+            if stuck == 1 { "it" } else { "them" },
         ));
     }
     (title, text.trim().to_owned())
@@ -216,7 +233,7 @@ pub fn advice(failures: &[Failure], os: Os, program: &str) -> (Vec<String>, Vec<
                 fix: Fix::Password,
                 count: admin,
                 why: format!(
-                    "{} to another user or the administrator. Your password is asked once, by macOS, for all of them.",
+                    "{} to another user or the administrator. macOS asks for your password or Touch ID, once, for all of them. This program never sees it.",
                     if admin == 1 { "1 belongs".to_owned() } else { format!("{admin} belong") }
                 ),
             }),
@@ -327,7 +344,7 @@ mod tests {
     #[test]
     fn clutter_confirmation_separates_the_permanent_part() {
         use crate::cleaner::clutter::{Category, CategoryResult, Item};
-        let item = |n: &str, size| Item { path: PathBuf::from(n), name: n.into(), size, selected: true };
+        let item = |n: &str, size| Item { path: PathBuf::from(n), name: n.into(), size, selected: true, locked: false };
         let mut scan = Scan {
             categories: vec![
                 CategoryResult { category: Category::UserCaches, items: vec![item("a", 2_000_000)] },
@@ -525,7 +542,9 @@ mod tests {
         let mut locked = found("com.foo.Bar", 10, Class::Safe, true);
         locked.locked = true;
         let (_, text) = confirm_apps(&[found("Foo.app", 10, Class::App, true), locked.clone()], "Trash");
-        assert!(text.contains("administrator password will be asked once for the 1 item marked with a lock"));
+        assert!(
+            text.contains("macOS will ask for your Mac password (or Touch ID) once, for the 1 item marked with a lock")
+        );
         locked.selected = false;
         let (_, text) = confirm_apps(&[found("Foo.app", 10, Class::App, true), locked], "Trash");
         assert!(!text.contains("password"));

@@ -75,6 +75,24 @@ pub struct Item {
     pub name: String,
     pub size: u64,
     pub selected: bool,
+    /// Belongs to somebody else (another user or the administrator). Moving it to the Trash
+    /// asks for the Mac's password; in the Trash category it cannot be emptied from here at
+    /// all, so it is never ticked.
+    pub locked: bool,
+}
+
+/// How much of a category is ticked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    None,
+    /// Some, not all: shown as a mixed box.
+    Some,
+    All,
+}
+
+/// `part` as a share of `whole`, from 0.0 to 1.0. A zero whole gives 0.0, never NaN.
+pub fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { (part as f64 / whole as f64).clamp(0.0, 1.0) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +104,44 @@ pub struct CategoryResult {
 impl CategoryResult {
     pub fn total(&self) -> u64 {
         self.items.iter().map(|i| i.size).sum()
+    }
+
+    /// Whether the item may be ticked at all: what is in the Trash and belongs to somebody
+    /// else cannot be emptied from here.
+    pub fn removable(&self, item: &Item) -> bool {
+        !(item.locked && self.category.action() == Action::Delete)
+    }
+
+    /// All, some or none of the items that can be ticked are ticked.
+    pub fn tick(&self) -> Tick {
+        let (mut on, mut off) = (0, 0);
+        for item in self.items.iter().filter(|i| self.removable(i)) {
+            if item.selected {
+                on += 1;
+            } else {
+                off += 1;
+            }
+        }
+        match (on, off) {
+            (0, _) => Tick::None,
+            (_, 0) => Tick::All,
+            _ => Tick::Some,
+        }
+    }
+
+    /// Ticks or unticks everything that can be ticked. (A mixed box that is clicked
+    /// becomes all ticked: the caller passes `true` for that.)
+    pub fn set_all(&mut self, on: bool) {
+        let delete = self.category.action() == Action::Delete;
+        for item in &mut self.items {
+            item.selected = on && !(item.locked && delete);
+        }
+    }
+
+    /// How many ticked items need the password, and their size.
+    pub fn selected_locked(&self) -> (usize, u64) {
+        let delete = self.category.action() == Action::Delete;
+        self.items.iter().filter(|i| i.selected && i.locked && !delete).fold((0, 0), |(n, b), i| (n + 1, b + i.size))
     }
 
     /// How many items are ticked, and their size.
@@ -133,6 +189,21 @@ impl Scan {
         }
         self.skipped.update(rescanned, other.skipped);
         self.cancelled |= other.cancelled;
+    }
+
+    /// This category's share of everything found, 0.0 to 1.0.
+    pub fn share_of(&self, result: &CategoryResult) -> f64 {
+        share(result.total(), self.found_bytes())
+    }
+
+    /// Ticked items that will need the Mac's password, and their size.
+    pub fn selected_locked(&self) -> (usize, u64) {
+        self.categories.iter().map(CategoryResult::selected_locked).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
+    /// Items that nothing here can remove (in the Trash, owned by somebody else).
+    pub fn unremovable(&self) -> usize {
+        self.categories.iter().map(|c| c.items.iter().filter(|i| !c.removable(i)).count()).sum()
     }
 
     /// Everything that was found, ticked or not.
@@ -234,6 +305,7 @@ fn candidates(policy: &Policy, dir: &Path, action: Action, skipped: &mut Skipped
 }
 
 fn item(
+    policy: &Policy,
     path: PathBuf,
     name: String,
     rule: &Rule,
@@ -255,10 +327,15 @@ fn item(
     if rule.skip_running && belongs_to_running(&name, ctx.running) {
         return None;
     }
-    Some(Item { path, name, size: size.bytes, selected: rule.selected })
+    let locked = policy.owned_by_other(&path);
+    Some(Item { path, name, size: size.bytes, selected: rule.selected, locked })
 }
 
 fn finish(scan: &mut Scan, category: Category, mut items: Vec<Item>) {
+    if category.action() == Action::Delete {
+        // Never ticked: emptying what somebody else owns is not done from here.
+        items.iter_mut().filter(|i| i.locked).for_each(|i| i.selected = false);
+    }
     items.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
     scan.categories.push(CategoryResult { category, items });
 }
@@ -275,7 +352,7 @@ fn gather(
     let mut items = Vec::new();
     for dir in dirs {
         for (path, name) in candidates(policy, dir, category.action(), &mut scan.skipped) {
-            items.extend(item(path, name, rule, ctx, cancel, &mut scan.skipped));
+            items.extend(item(policy, path, name, rule, ctx, cancel, &mut scan.skipped));
         }
     }
     items
@@ -341,7 +418,7 @@ fn scan_mac_in(
     for (path, name) in cache_entries {
         let (target, rule) =
             if is_orphan(&name, ctx) { (&mut orphans, &orphan_rule) } else { (&mut caches, &cache_rule) };
-        target.extend(item(path, name, rule, ctx, cancel, &mut scan.skipped));
+        target.extend(item(policy, path, name, rule, ctx, cancel, &mut scan.skipped));
     }
     finish(&mut scan, Category::UserCaches, caches);
 
@@ -384,7 +461,7 @@ fn scan_mac_in(
     for dir in others.iter().filter(|d| wanted(d)) {
         for (path, name) in candidates(policy, dir, Action::Trash, &mut scan.skipped) {
             if is_orphan(&name, ctx) {
-                orphans.extend(item(path, name, &orphan_rule, ctx, cancel, &mut scan.skipped));
+                orphans.extend(item(policy, path, name, &orphan_rule, ctx, cancel, &mut scan.skipped));
             }
         }
     }
@@ -755,5 +832,91 @@ mod tests {
         b.skipped.note(Path::new("/b"));
         a.merge(b, &[PathBuf::from("/a"), PathBuf::from("/b")]);
         assert_eq!(a.skipped.dirs, vec![PathBuf::from("/b")]);
+    }
+
+    fn item_of(name: &str, size: u64, selected: bool, locked: bool) -> Item {
+        Item { path: PathBuf::from(format!("/x/{name}")), name: name.into(), size, selected, locked }
+    }
+
+    #[test]
+    fn shares_are_fractions_of_the_total_and_never_nan() {
+        assert_eq!(share(0, 0), 0.0);
+        assert_eq!(share(5, 0), 0.0);
+        assert_eq!(share(0, 10), 0.0);
+        assert_eq!(share(5, 10), 0.5);
+        assert_eq!(share(10, 10), 1.0);
+        assert_eq!(share(11, 10), 1.0, "clamped");
+        assert_eq!(share(u64::MAX, u64::MAX), 1.0);
+        let scan = Scan {
+            categories: vec![
+                CategoryResult { category: Category::UserCaches, items: vec![item_of("a", 750, true, false)] },
+                CategoryResult { category: Category::OldLogs, items: vec![item_of("b", 250, true, false)] },
+                CategoryResult { category: Category::CrashReports, items: Vec::new() },
+            ],
+            ..Scan::default()
+        };
+        let shares: Vec<f64> = scan.categories.iter().map(|c| scan.share_of(c)).collect();
+        assert_eq!(shares, vec![0.75, 0.25, 0.0]);
+        assert_eq!(Scan::default().share_of(&scan.categories[0]), 0.0, "an empty scan has no shares");
+    }
+
+    #[test]
+    fn the_category_box_is_mixed_when_only_some_items_are_ticked() {
+        let mut result = CategoryResult {
+            category: Category::UserCaches,
+            items: vec![item_of("a", 1, true, false), item_of("b", 1, false, false)],
+        };
+        assert_eq!(result.tick(), Tick::Some);
+        result.set_all(true);
+        assert_eq!(result.tick(), Tick::All);
+        result.set_all(false);
+        assert_eq!(result.tick(), Tick::None);
+        let empty = CategoryResult { category: Category::OldLogs, items: Vec::new() };
+        assert_eq!(empty.tick(), Tick::None);
+    }
+
+    #[test]
+    fn what_cannot_be_emptied_is_never_ticked_and_does_not_make_the_box_mixed() {
+        let mut bin = CategoryResult {
+            category: Category::Trash,
+            items: vec![item_of("mine", 1, true, false), item_of("theirs", 1, false, true)],
+        };
+        assert_eq!(bin.tick(), Tick::All, "the one that cannot be ticked does not count");
+        bin.set_all(false);
+        bin.set_all(true);
+        assert!(bin.items[0].selected && !bin.items[1].selected);
+        assert_eq!(bin.selected_locked(), (0, 0), "emptying is never done with a password");
+        // In a category that goes to the Trash, a locked item can be ticked and counts.
+        let mut caches = CategoryResult {
+            category: Category::UserCaches,
+            items: vec![item_of("mine", 5, true, false), item_of("theirs", 7, true, true)],
+        };
+        assert_eq!(caches.selected_locked(), (1, 7));
+        caches.set_all(true);
+        assert!(caches.items[1].selected);
+        let scan = Scan { categories: vec![bin, caches], ..Scan::default() };
+        assert_eq!(scan.selected_locked(), (1, 7));
+        assert_eq!(scan.unremovable(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn items_somebody_else_owns_are_marked_up_front() {
+        use crate::cleaner::safety::current_uid;
+        let w = world("locks");
+        make(&w, "Library/Caches/com.old.Cache/blob", 3);
+        make(&w, ".Trash/thing.txt", 0);
+        let ours = scan(&w, &[], &["com.old.cache"]);
+        assert!(ours.categories.iter().all(|c| c.items.iter().all(|i| !i.locked)));
+        // The same disk seen by a user who owns none of it.
+        let theirs = Policy::new(w.policy.roots().to_vec(), OWN, current_uid().map(|u| u.wrapping_add(1)));
+        let installed = vec!["com.old.cache".to_owned()];
+        let ctx = Context { now: SystemTime::now(), running: &[], installed_ids: &installed };
+        let s = scan_mac(&theirs, &w.tree.home(), Some(&w.tree.temp()), &ctx, &AtomicBool::new(false), &mut |_| {});
+        let caches = s.categories.iter().find(|c| c.category == Category::UserCaches).unwrap();
+        assert!(caches.items[0].locked && caches.items[0].selected, "ticked, and will ask for the password");
+        let bin = s.categories.iter().find(|c| c.category == Category::Trash).unwrap();
+        assert!(bin.items[0].locked && !bin.items[0].selected, "never ticked in the Trash");
+        assert_eq!(s.selected_locked().0, 1);
     }
 }

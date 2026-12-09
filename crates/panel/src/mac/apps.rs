@@ -9,7 +9,9 @@
 //! What is decided (grouping, ordering, wording, when to quit) lives in
 //! `blankr_core::apps`; `read.rs` reads the Mac; `close.rs` is the watcher.
 
+mod ax;
 mod close;
+mod memory;
 mod read;
 
 use std::cell::{Cell, RefCell};
@@ -17,9 +19,10 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use blankr_core::apps::{
-    Entry, Order, format_percent, format_size, is_listed, is_protected, keep, percent, release, sort,
+    Entry, Order, Watching, format_percent, format_size, is_listed, is_protected, keep, percent, release, sort,
 };
 use blankr_ui::mac::{Backdrop, IconButton, Style, after, font, label, mtm, ns, rect, timer};
+use blankr_ui::product;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, define_class, msg_send, sel};
@@ -97,7 +100,9 @@ fn with_inner(action: impl FnOnce(&Rc<Inner>)) {
 
 /// Picks up "Quit Apps on Close" again after a restart. Runs once, when the panel starts.
 pub fn start_background(app: &App) {
-    close::apply(app.settings().quit_apps_on_close);
+    close::apply(app.settings().quit_apps_on_close, false);
+    #[cfg(feature = "test-hooks")]
+    close::register_test_hooks();
 }
 
 struct Row {
@@ -113,6 +118,8 @@ struct Inner {
     view: Retained<Backdrop>,
     title: Retained<NSTextField>,
     caption: Retained<NSTextField>,
+    /// Opens the Accessibility privacy settings.
+    allow: Retained<IconButton>,
     switch: Retained<NSSwitch>,
     count: Retained<NSTextField>,
     sort: Retained<IconButton>,
@@ -129,6 +136,8 @@ struct Inner {
     addable: RefCell<Vec<String>>,
     alert: RefCell<Option<Retained<NSAlert>>>,
     kept_height: Cell<f64>,
+    /// The Memory card above the list.
+    memory: memory::Card,
 }
 
 pub struct AppsView {
@@ -153,7 +162,19 @@ impl AppsView {
 
         let title = label("Quit Apps on Close", &font(12.5, semibold), &NSColor::labelColor());
         let caption = secondary(11.0);
-        caption.setStringValue(&ns("Quits an app when its last window closes."));
+        caption.setStringValue(&ns(&Watching::Off.describe()));
+        // Shown only while the switch is on and macOS has not given the permission.
+        let allow = IconButton::new(
+            Style::tool(1.0),
+            &format!(
+                "Quit Apps on Close needs the Accessibility permission to tell a closed window from a hidden one. \
+                 In Privacy settings, turn on \u{201C}{}\u{201D}.",
+                product().panel_program
+            ),
+            super::system::open_accessibility_settings,
+        );
+        allow.set_text("Allow\u{2026}", &font(11.0, regular), &NSColor::labelColor());
+        allow.setHidden(true);
         let switch = NSSwitch::new(mtm());
         switch.setControlSize(NSControlSize::Small);
         // SAFETY: the target implements the action and lives as long as the page.
@@ -175,10 +196,18 @@ impl AppsView {
         scroll.setDocumentView(Some(&doc));
         let kept = Backdrop::new(None, &[]);
         doc.addSubview(&kept);
+        let memory = memory::Card::new(|| {
+            with_inner(|i| {
+                i.memory.flip();
+                i.place();
+            })
+        });
+        doc.addSubview(&memory.view);
 
         for v in [&title, &caption, &count] {
             view.addSubview(v);
         }
+        view.addSubview(&allow);
         view.addSubview(&switch);
         view.addSubview(&sort);
         view.addSubview(&scroll);
@@ -187,6 +216,7 @@ impl AppsView {
             view: view.clone(),
             title,
             caption,
+            allow,
             switch,
             count,
             sort,
@@ -202,6 +232,7 @@ impl AppsView {
             addable: RefCell::new(Vec::new()),
             alert: RefCell::new(None),
             kept_height: Cell::new(0.0),
+            memory,
         });
         CURRENT.with(|c| *c.borrow_mut() = Rc::downgrade(&inner));
         let this = AppsView { view: Retained::into_super(view), inner };
@@ -213,7 +244,8 @@ impl AppsView {
         let (w, h) = (frame.size.width, frame.size.height);
         let i = &self.inner;
         i.title.setFrame(rect(14.0, 10.0, w - 90.0, 16.0));
-        i.caption.setFrame(rect(14.0, 28.0, w - 28.0, 14.0));
+        i.caption.setFrame(rect(14.0, 28.0, w - 28.0 - 70.0, 14.0));
+        i.allow.setFrame(rect(w - 14.0 - 64.0, 30.0, 64.0, 16.0));
         let size = i.switch.fittingSize();
         i.switch.setFrame(rect(w - 14.0 - size.width, 18.0 - size.height / 2.0, size.width, size.height));
         i.count.setFrame(rect(14.0, 54.0, 120.0, 14.0));
@@ -226,6 +258,7 @@ impl AppsView {
         let settings = app.settings();
         i.order.set(Order::from_index(settings.apps_order));
         i.switch.setState(isize::from(settings.quit_apps_on_close));
+        i.show_close_status();
         i.show_order();
         i.total.set(read::total_memory());
         i.refresh();
@@ -271,7 +304,9 @@ impl Inner {
         if !self.visible() {
             return;
         }
+        self.show_close_status();
         *self.items.borrow_mut() = read::snapshot();
+        self.memory.refresh();
         self.place();
     }
 
@@ -296,7 +331,16 @@ impl Inner {
 
     fn set_close(&self, on: bool) {
         super::with(|app| app.change_settings(|s| s.quit_apps_on_close = on));
-        close::apply(on);
+        close::apply(on, true);
+        self.show_close_status();
+    }
+
+    /// The line under the switch: what the watcher is doing, and the way to grant the
+    /// permission it may be waiting for.
+    fn show_close_status(&self) {
+        let status = close::status();
+        set_text(&self.caption, &status.describe());
+        self.allow.setHidden(status != Watching::NeedsPermission);
     }
 
     // The list
@@ -321,7 +365,9 @@ impl Inner {
             }
             here
         });
-        let mut y = 2.0;
+        self.memory.view.setFrameOrigin(NSPoint::new(MARGIN, 2.0));
+        let memory = self.memory.height();
+        let mut y = 2.0 + if memory > 0.0 { memory + GAP } else { 0.0 };
         for entry in &entries {
             let item = &items[entry.id as usize];
             let row = rows.entry(item.app.pid).or_insert_with(|| {

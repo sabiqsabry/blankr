@@ -325,6 +325,14 @@ impl Policy {
         }
     }
 
+    /// Whether the item belongs to somebody else (another user or the administrator), so
+    /// that moving it to the Trash will need the administrator's password. Looks at the disk,
+    /// never follows a link. `false` where the system has no such idea, or the item is gone.
+    pub fn owned_by_other(&self, path: &Path) -> bool {
+        let Some(uid) = self.uid else { return false };
+        fs::symlink_metadata(path).ok().and_then(|m| owner(&m)).is_some_and(|o| o != uid)
+    }
+
     /// The last gate, run immediately before removal: the path's text, then the disk. The
     /// root must be a real folder, the item must exist and belong to this user. The item
     /// itself may be a link (which is then all that goes); nothing is followed.

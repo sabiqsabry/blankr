@@ -129,7 +129,7 @@ pub fn run(policy: &Policy, requests: &[Request], remover: &dyn Remover, cancel:
                 continue;
             }
             Err(refusal) => {
-                fail(&mut outcome, reason_for(refusal));
+                fail(&mut outcome, for_action(reason_for(refusal), request.action));
                 continue;
             }
         }
@@ -143,11 +143,23 @@ pub fn run(policy: &Policy, requests: &[Request], remover: &dyn Remover, cancel:
             }
             Err(error) => match policy.diagnose(&request.path, error.errno, &error.message) {
                 Reason::Gone => outcome.gone.push(request.path.clone()),
-                reason => fail(&mut outcome, reason),
+                reason => fail(&mut outcome, for_action(reason, request.action)),
             },
         }
     }
     outcome
+}
+
+/// Emptying the Trash is never done with the administrator's rights, so for it "needs a
+/// password" is a plain fact, not something that can be fixed with a button here.
+fn for_action(reason: Reason, action: Action) -> Reason {
+    match (reason, action) {
+        (Reason::NeedsAdmin, Action::Delete) => Reason::Kept(
+            "It belongs to another user or the administrator. Empty the Trash in Finder, which can ask for your password."
+                .to_owned(),
+        ),
+        (reason, _) => reason,
+    }
 }
 
 /// What a refusal by the gate is called in a report.

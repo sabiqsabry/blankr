@@ -46,6 +46,11 @@ fn requested_tab() -> Option<String> {
 }
 
 pub fn run() {
+    // The Cleaner's administrator step (`--elevated-remove`): it does its one job and ends,
+    // before any window, tray icon, hotkey or single-copy lock exists.
+    if let Some(code) = cleaner::run_elevated() {
+        std::process::exit(code);
+    }
     start_up();
     // How an installer closes a running panel before replacing it.
     if std::env::args_os().any(|a| a == "--quit") {
