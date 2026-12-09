@@ -435,19 +435,23 @@ mod tests {
     use super::*;
     use crate::cleaner::testing::Tree;
 
+    #[cfg(unix)]
     const OWN: &[&str] = &["Mine", "sibling", "com.mine", "com.sibling"];
 
+    #[cfg(unix)]
     struct World {
         tree: Tree,
         policy: Policy,
     }
 
+    #[cfg(unix)]
     fn world(name: &str) -> World {
         let tree = Tree::new(name);
         let policy = Policy::mac(&tree.home(), Some(&tree.temp()), OWN).unwrap();
         World { tree, policy }
     }
 
+    #[cfg(unix)]
     fn make(w: &World, relative: &str, days: u64) -> PathBuf {
         let path = w.tree.home_file(relative, &[7; 4000]);
         // The folders made on the way too, so that only `days` decides.
@@ -458,10 +462,12 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     fn age_dir(w: &World, relative: &str, days: u64) {
         w.tree.age(&w.tree.home().join(relative), days);
     }
 
+    #[cfg(unix)]
     fn scan(w: &World, running: &[RunningApp], installed: &[&str]) -> Scan {
         let installed: Vec<String> = installed.iter().map(|s| (*s).to_owned()).collect();
         let ctx = Context { now: SystemTime::now(), running, installed_ids: &installed };
@@ -482,6 +488,7 @@ mod tests {
         n
     }
 
+    #[cfg(unix)]
     #[test]
     fn caches_skip_fresh_apple_own_hidden_and_running() {
         let w = world("caches");
@@ -502,6 +509,7 @@ mod tests {
         assert_eq!(names(&s, Category::UserCaches), vec!["OldName", "com.old.Cache"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_is_as_new_as_its_newest_file() {
         let w = world("newest");
@@ -512,6 +520,7 @@ mod tests {
         assert!(names(&s, Category::UserCaches).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn temp_files_need_three_days() {
         let w = world("temp");
@@ -522,6 +531,7 @@ mod tests {
         assert_eq!(names(&s, Category::TempFiles), vec!["old.tmp"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn logs_need_thirty_days_and_crash_reports_are_their_own_category() {
         let w = world("logs");
@@ -538,6 +548,7 @@ mod tests {
         assert_eq!(names(&s, Category::CrashReports), vec!["crash1.ips", "crash2.ips", "old.crash"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn trash_is_listed_for_deletion() {
         let w = world("trash");
@@ -552,6 +563,7 @@ mod tests {
         assert_eq!(t.to_trash_count, 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn leftovers_of_removed_apps_are_a_best_guess_and_not_ticked() {
         let w = world("orphans");
@@ -578,6 +590,7 @@ mod tests {
         assert_eq!(all.len(), before);
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_safe_classes_are_ever_orphans() {
         // Application Support, Containers and Preferences are never offered, even for
@@ -591,6 +604,7 @@ mod tests {
         assert!(s.categories.iter().all(|c| c.items.is_empty()), "{s:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn totals_selection_and_requests() {
         let w = world("totals");
@@ -612,6 +626,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn every_listed_item_passes_the_gate() {
         let w = world("gate");
@@ -636,6 +651,7 @@ mod tests {
         assert!(count >= 5);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancelling_ends_early() {
         let w = world("cancel");
@@ -647,6 +663,7 @@ mod tests {
         assert_eq!(s.found_bytes(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn progress_names_each_category_in_order() {
         let w = world("progress");
@@ -661,7 +678,8 @@ mod tests {
     fn windows_scan() {
         let tree = Tree::new("win");
         let root = tree.root().to_path_buf();
-        let (roaming, local) = (root.join("AppData/Roaming"), root.join("AppData/Local"));
+        let app_data = root.join("AppData");
+        let (roaming, local) = (app_data.join("Roaming"), app_data.join("Local"));
         let temp = local.join("Temp");
         for (rel, days) in [
             ("AppData/Local/Temp/old.tmp", 5),

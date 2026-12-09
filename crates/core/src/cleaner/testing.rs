@@ -38,14 +38,14 @@ impl Tree {
     }
 
     pub fn dir(&self, relative: &str) -> PathBuf {
-        let path = self.0.join(relative);
+        let path = self.0.join(native(relative));
         fs::create_dir_all(&path).unwrap();
         path
     }
 
     /// A file under the tree (made with its folders), `relative` to the tree's root.
     pub fn file(&self, relative: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(relative);
+        let path = self.0.join(native(relative));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, bytes).unwrap();
         path
@@ -59,8 +59,28 @@ impl Tree {
     /// Sets a file's or folder's modification time to `days` ago (not what is inside it).
     pub fn age(&self, path: &Path, days: u64) {
         let when = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400 + 60);
-        fs::File::open(path).unwrap().set_modified(when).unwrap();
+        open_for_times(path).set_modified(when).unwrap();
     }
+}
+
+/// `relative` written with `/` (as the tests do) in the system's own separator, so that
+/// every path built from it compares equal to the ones the program builds with `join`.
+fn native(relative: &str) -> PathBuf {
+    relative.split('/').collect()
+}
+
+/// A handle that can change the times of a file or a folder. Windows refuses to open a
+/// folder without the backup-semantics flag, and changing times needs write access.
+#[cfg(windows)]
+fn open_for_times(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).unwrap()
+}
+
+#[cfg(not(windows))]
+fn open_for_times(path: &Path) -> fs::File {
+    fs::File::open(path).unwrap()
 }
 
 impl Drop for Tree {

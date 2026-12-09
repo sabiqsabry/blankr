@@ -225,7 +225,13 @@ pub fn waiting_text(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::cleaner::testing::Tree;
+
+    /// A path text that counts as absolute on this system (`/ok` here, `C:/ok` on Windows).
+    fn abs(text: &str) -> String {
+        if cfg!(windows) { format!("C:{text}") } else { text.to_owned() }
+    }
 
     fn failure(path: &str, reason: Reason) -> Failure {
         Failure { path: PathBuf::from(path), reason, size: 100, action: Action::Trash }
@@ -308,9 +314,9 @@ mod tests {
             "/Users/t/Library/Caches/caf\u{e9} \u{65e5}\u{672c}",
         ];
         for n in names {
-            p.record(&[failure(n, Reason::Privacy)]);
+            p.record(&[failure(&abs(n), Reason::Privacy)]);
         }
-        p.record(&[Failure { action: Action::Delete, ..failure("/Users/t/.Trash/x", Reason::NeedsAdmin) }]);
+        p.record(&[Failure { action: Action::Delete, ..failure(&abs("/Users/t/.Trash/x"), Reason::NeedsAdmin) }]);
         let text = p.to_text();
         assert_eq!(text.lines().count(), 1 + names.len() + 1, "one line per item, whatever the names hold");
         assert_eq!(Pending::from_text(&text), p);
@@ -320,18 +326,23 @@ mod tests {
     fn rubbish_in_the_file_is_ignored() {
         assert!(Pending::from_text("").is_empty());
         assert!(Pending::from_text("something else\nprivacy\ttrash\t1\t/a\n").is_empty());
-        let text = "cleaner-waiting 1\nprivacy\ttrash\t5\t/ok\nbogus\ttrash\t5\t/x\nprivacy\tfly\t5\t/x\nprivacy\ttrash\tmany\t/x\nprivacy\ttrash\t5\trelative\nprivacy\ttrash\t5\t/bad\\q\nshort\ngone\ttrash\t1\t/y\n";
-        let p = Pending::from_text(text);
+        let (ok, bad, y) = (abs("/ok"), abs("/bad\\q"), abs("/y"));
+        let x = abs("/x");
+        let text = format!(
+            "cleaner-waiting 1\nprivacy\ttrash\t5\t{ok}\nbogus\ttrash\t5\t{x}\nprivacy\tfly\t5\t{x}\nprivacy\ttrash\tmany\t{x}\nprivacy\ttrash\t5\trelative\nprivacy\ttrash\t5\t{bad}\nshort\ngone\ttrash\t1\t{y}\n"
+        );
+        let p = Pending::from_text(&text);
         assert_eq!(p.len(), 1);
-        assert_eq!(p.items()[0].path, PathBuf::from("/ok"));
+        assert_eq!(p.items()[0].path, PathBuf::from(&ok));
         // Not an unbounded list.
         let mut big = String::from("cleaner-waiting 1\n");
         for i in 0..2000 {
-            big.push_str(&format!("privacy\ttrash\t1\t/x{i}\n"));
+            big.push_str(&format!("privacy\ttrash\t1\t{}\n", abs(&format!("/x{i}"))));
         }
         assert_eq!(Pending::from_text(&big).len(), MAX_ITEMS);
     }
 
+    #[cfg(unix)]
     #[test]
     fn reading_back_gates_every_path_again() {
         let tree = Tree::new("pending-load");

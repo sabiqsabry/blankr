@@ -441,20 +441,25 @@ pub fn plausible_mac_temp(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::cleaner::testing::Tree;
 
+    #[cfg(unix)]
     fn policy(home: &Path) -> Policy {
         Policy::mac(home, Some(&home.join("tmp/T")), &["Mine", "sibling", "com.mine", "com.sibling", "mine."]).unwrap()
     }
 
+    #[cfg(unix)]
     fn home() -> PathBuf {
         PathBuf::from("/Users/test")
     }
 
+    #[cfg(unix)]
     fn ok(p: &Policy, path: &str) -> bool {
         p.check(Path::new(path), Action::Trash).is_ok()
     }
 
+    #[cfg(unix)]
     #[test]
     fn allows_exact_children_of_the_roots() {
         let p = policy(&home());
@@ -468,6 +473,7 @@ mod tests {
         assert!(ok(&p, "/Users/test/Library/Logs/DiagnosticReports/x.ips"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_roots_and_their_parents() {
         let p = policy(&home());
@@ -511,6 +517,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_deeper_paths() {
         let p = policy(&home());
@@ -520,6 +527,7 @@ mod tests {
         assert!(!ok(&p, "/Users/test/Library/Logs/DiagnosticReports"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_apple_items() {
         let p = policy(&home());
@@ -530,6 +538,7 @@ mod tests {
         assert!(!ok(&p, "/Users/test/Library/Caches/COM.APPLE.thing"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_own_data() {
         let p = policy(&home());
@@ -553,6 +562,7 @@ mod tests {
         assert!(ok(&p, "/Users/test/Library/Caches/siblings"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_odd_paths() {
         let p = policy(&home());
@@ -568,6 +578,7 @@ mod tests {
         assert_eq!(p.classify(Path::new("/Users/other/Library/Caches/foo")), Err(Refusal::OutsideAllowList));
     }
 
+    #[cfg(unix)]
     #[test]
     fn actions_suit_their_roots() {
         let p = policy(&home());
@@ -581,6 +592,7 @@ mod tests {
         assert_eq!(p.check(app, Action::Delete), Err(Refusal::WrongKind));
     }
 
+    #[cfg(unix)]
     #[test]
     fn case_does_not_get_around_protection() {
         let p = policy(&home());
@@ -590,6 +602,7 @@ mod tests {
         assert!(!ok(&p, "/Users/test/Library/Application Support/MOBILE DOCUMENTS"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_silly_home_gives_no_policy() {
         assert!(Policy::mac(Path::new("/"), None, &[]).is_none());
@@ -598,6 +611,7 @@ mod tests {
         assert!(Policy::mac(Path::new("/Users/x/../y"), None, &[]).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn untrusted_temp_is_not_a_root() {
         let p = Policy::mac(&home(), Some(Path::new("/tmp")), &[]).unwrap();
@@ -611,14 +625,24 @@ mod tests {
 
     #[test]
     fn windows_rules() {
+        // Paths as this system writes them: `/C/Users/...` here, `C:\Users\...` on Windows.
+        fn native(s: &str) -> PathBuf {
+            if cfg!(windows) {
+                let rest = s.trim_start_matches('/');
+                let (drive, tail) = rest.split_once('/').unwrap_or((rest, ""));
+                PathBuf::from(format!("{drive}:\\{}", tail.replace('/', "\\")))
+            } else {
+                PathBuf::from(s)
+            }
+        }
         let p = Policy::windows(
-            Path::new("/C/Users/t/AppData/Roaming"),
-            Path::new("/C/Users/t/AppData/Local"),
-            Some(Path::new("/C/Users/t/AppData/Local/Temp")),
+            &native("/C/Users/t/AppData/Roaming"),
+            &native("/C/Users/t/AppData/Local"),
+            Some(&native("/C/Users/t/AppData/Local/Temp")),
             &["Mine", "sibling"],
         )
         .unwrap();
-        let ok = |s: &str| p.check(Path::new(s), Action::Trash).is_ok();
+        let ok = |s: &str| p.check(&native(s), Action::Trash).is_ok();
         assert!(ok("/C/Users/t/AppData/Roaming/Slack"));
         assert!(ok("/C/Users/t/AppData/Local/Slack"));
         assert!(ok("/C/Users/t/AppData/Local/Temp/old.tmp"));
@@ -637,6 +661,7 @@ mod tests {
         assert!(!ok("/C/Users/t/AppData/Roaming/Slack/../../Documents"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn authorize_checks_the_disk() {
         let tree = Tree::new("authorize");
@@ -674,10 +699,12 @@ mod tests {
         assert_eq!(p.authorize(&home.join("Library/Logs/thing.log"), Action::Trash), Err(Refusal::SymlinkedParent));
     }
 
+    #[cfg(unix)]
     fn system_policy(home: &Path) -> Policy {
         Policy::mac_with_system(home, None, &["Mine", "com.mine"]).unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn system_folders_are_roots_only_with_the_system_policy() {
         let plain = policy(&home());
@@ -698,6 +725,7 @@ mod tests {
         assert!(!p.is_system_wide(Path::new("/Users/test/Library/Caches/foo")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_system_policy_keeps_everything_else_out() {
         let p = system_policy(&home());
@@ -728,6 +756,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_last_gate_before_elevation_checks_the_disk() {
         let tree = Tree::new("elevated-gate");
@@ -768,6 +797,7 @@ mod tests {
         assert_eq!(p.authorize_elevated(&home.join("Library/Logs/thing.log")), Err(Refusal::SymlinkedParent));
     }
 
+    #[cfg(unix)]
     #[test]
     fn failures_are_classified_from_the_disk() {
         let tree = Tree::new("diagnose");

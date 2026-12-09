@@ -170,14 +170,17 @@ pub fn escalate(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
     }
 
+    #[cfg(unix)]
     fn text(arguments: &[OsString]) -> Vec<String> {
         arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn arguments_are_the_fixed_script_then_each_path_on_its_own() {
         let nasty = [
@@ -205,6 +208,7 @@ mod tests {
         assert!(!script.contains("do shell script") && !script.contains("sudo"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn plain_paths_only() {
         for bad in ["relative/path", "-rf", "", "/", "/Library/Caches/../../etc/passwd", "/Library/./Caches/x"] {
