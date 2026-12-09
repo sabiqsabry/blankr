@@ -19,13 +19,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use blankr_core::cleaner::{
-    Action, AppIdentity, Category, Class, Context, Found, Outcome, Scan, Size, confirm_apps, confirm_clutter,
-    find_leftovers, format_size, mac_places, measure, outcome_lines, review_requests, run, scan_mac, selected_bytes,
-    unique_ids,
+    Access, Action, AppIdentity, Category, Class, Context, Failure, Fix, Found, Location, Os, Outcome, Pending, Reason,
+    Request, Scan, Size, Skipped, Summary, confirm_apps, confirm_clutter, escalate, find_leftovers, format_size,
+    mac_places, mac_system_places, measure, merge_found, review_requests, run, scan_mac, scan_mac_only, selected_bytes,
+    summarize, unique_ids, waiting_text,
 };
+use blankr_core::tools::Id;
 use blankr_ui::mac::{Backdrop, Edge, font, label, mtm, ns, rect, symbol};
 use dispatch2::DispatchQueue;
-use native::{AppInfo, Trasher};
+use native::{AppInfo, FinderElevator, Trasher};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadOnly, define_class, msg_send, sel};
@@ -65,7 +67,95 @@ enum ReviewState {
     Ready,
     Confirm(String, String),
     Removing,
-    Report(Vec<String>),
+    Report(Report),
+}
+
+/// What the last removal did, and what is still there.
+struct Report {
+    summary: Summary,
+    /// Everything that is still there, with its reason.
+    still: Vec<Failure>,
+}
+
+impl Report {
+    /// A report that is only a sentence.
+    fn message(text: &str) -> Report {
+        Report { summary: Summary { headline: text.to_owned(), ..Summary::default() }, still: Vec::new() }
+    }
+}
+
+/// How far the user is with Full Disk Access.
+#[derive(Clone, PartialEq, Eq)]
+enum Stage {
+    /// Not asked for: nothing has failed that needs it, or it has not been offered yet.
+    Idle,
+    /// System Settings was opened; waiting for the user.
+    Asked,
+    /// The quiet check says this program may now look into private folders.
+    Granted,
+    /// The user says it is on, but this program does not have it yet: it needs a restart.
+    NeedsRestart,
+    /// A restart would end something that is running; says what.
+    Busy(String),
+}
+
+/// Buttons that rows can carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    OpenAccess,
+    ShowProgram,
+    Enabled,
+    CheckAgain,
+    Restart,
+    RestartAnyway,
+    NotNow,
+    TryAgain,
+    Password,
+    ScanSkipped,
+    TryWaiting,
+    DismissWaiting,
+}
+
+impl Act {
+    const ALL: [Act; 12] = [
+        Act::OpenAccess,
+        Act::ShowProgram,
+        Act::Enabled,
+        Act::CheckAgain,
+        Act::Restart,
+        Act::RestartAnyway,
+        Act::NotNow,
+        Act::TryAgain,
+        Act::Password,
+        Act::ScanSkipped,
+        Act::TryWaiting,
+        Act::DismissWaiting,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Act::OpenAccess => "Open Privacy Settings",
+            Act::ShowProgram => "Show in Finder",
+            Act::Enabled => "I've turned it on",
+            Act::CheckAgain => "Check again",
+            Act::Restart => "Restart to apply",
+            Act::RestartAnyway => "Restart anyway",
+            Act::NotNow => "Not now",
+            Act::TryAgain | Act::TryWaiting => "Try again",
+            Act::Password => "Remove with password\u{2026}",
+            Act::ScanSkipped => "Scan skipped folders",
+            Act::DismissWaiting => "Dismiss",
+        }
+    }
+
+    fn from_tag(tag: isize) -> Option<Act> {
+        usize::try_from(tag).ok().and_then(|i| Act::ALL.get(i).copied())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn from_name(name: &str) -> Option<Act> {
+        Act::ALL.iter().copied().find(|a| format!("{a:?}").eq_ignore_ascii_case(name))
+    }
 }
 
 struct AppRow {
@@ -76,8 +166,8 @@ struct AppRow {
 struct Review {
     app: AppInfo,
     found: Vec<Found>,
-    /// Some folders could not be read.
-    denied: bool,
+    /// Folders that could not be read because macOS keeps them private.
+    skipped: Skipped,
     /// Why the application itself can't be moved from here.
     app_note: Option<&'static str>,
     running: bool,
@@ -90,7 +180,7 @@ enum ClutterState {
     Results,
     Confirm(String, String),
     Removing,
-    Report(Vec<String>),
+    Report(Report),
 }
 
 struct Clutter {
@@ -109,15 +199,35 @@ struct State {
     review: Option<Review>,
     clutter: Clutter,
     entries: Vec<Entry>,
+    /// What could not be removed and is still waiting (also saved to a file).
+    pending: Pending,
+    /// The "still waiting" notice from an earlier visit has not been dealt with.
+    waiting: bool,
+    stage: Stage,
 }
 
 enum Row {
     Head(String, String),
-    Group { cat: usize, title: String, detail: String, state: isize },
+    /// A sentence in bold, wrapping.
+    Title(String),
+    /// One short line of a list.
+    Line(String),
+    /// An item that is still there.
+    Still(usize),
+    Actions(Vec<Act>),
+    Group {
+        cat: usize,
+        title: String,
+        detail: String,
+        state: isize,
+    },
     Note(String, bool),
     App(usize),
     Found(usize),
-    Item { cat: usize, idx: usize },
+    Item {
+        cat: usize,
+        idx: usize,
+    },
     Quit(String),
 }
 
@@ -136,10 +246,12 @@ enum Slot {
 enum Event {
     Apps(Vec<AppInfo>, Vec<String>),
     Size(PathBuf, u64),
-    Leftovers { found: Vec<Found>, denied: bool, app_note: Option<&'static str> },
+    Leftovers { found: Vec<Found>, skipped: Skipped, app_note: Option<&'static str>, locked_app: bool },
+    MoreLeftovers { found: Vec<Found>, skipped: Skipped, dirs: Vec<PathBuf> },
     Progress(Category),
     Scanned(Scan),
-    Removed(Outcome),
+    Rescanned { scan: Scan, dirs: Vec<PathBuf> },
+    Removed(Outcome, Vec<Request>),
 }
 
 thread_local! {
@@ -263,6 +375,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(blankrAct:))]
+        fn act(&self, sender: &NSButton) {
+            if let (Some(i), Some(act)) = (inner(), Act::from_tag(sender.tag())) {
+                i.act(act);
+            }
+        }
+
         #[unsafe(method(blankrBack:))]
         fn back(&self, _sender: Option<&AnyObject>) {
             if let Some(i) = inner() {
@@ -278,6 +397,14 @@ define_class!(
         }
     }
 );
+
+/// Where an app's leftovers are looked for: the user's folders, and the shared ones, which
+/// are matched exactly.
+fn places(home: &std::path::Path) -> Vec<(Location, PathBuf)> {
+    let mut places = mac_places(home);
+    places.extend(mac_system_places());
+    places
+}
 
 /// The tag that tells a checkbox which item it belongs to.
 fn item_tag(cat: usize, idx: usize) -> isize {
@@ -413,6 +540,9 @@ impl CleanerView {
         footer.addSubview(&secondary);
         view.addSubview(&footer);
 
+        // What an earlier visit left waiting, gated again before it is shown.
+        let pending = native::policy().map(|p| Pending::load(&native::pending_file(), &p)).unwrap_or_default();
+        let waiting = !pending.is_empty();
         let inner = Rc::new(Inner {
             root: view.clone(),
             section_control,
@@ -435,6 +565,9 @@ impl CleanerView {
                 review: None,
                 clutter: Clutter { state: ClutterState::Idle, scan: Scan::default() },
                 entries: Vec::new(),
+                pending,
+                waiting,
+                stage: Stage::Idle,
             }),
             icons: RefCell::new(HashMap::new()),
             jobs: [RefCell::new((0, Arc::default())), RefCell::new((0, Arc::default()))],
@@ -460,9 +593,18 @@ impl CleanerView {
             i.load_apps();
         }
         i.update_running();
+        i.recheck_access();
         i.render();
         #[cfg(feature = "test-hooks")]
         test_script();
+    }
+
+    /// The panel got the keyboard back, perhaps from System Settings: look again, quietly,
+    /// whether Full Disk Access has been switched on.
+    pub fn on_focus(&self) {
+        if self.inner.recheck_access() {
+            self.inner.render();
+        }
     }
 
     /// Nothing may run while the tab is hidden: scans and reads stop, timers are removed.
@@ -534,18 +676,31 @@ impl Inner {
                 }
                 self.reload_soon();
             }
-            Event::Leftovers { found, denied, app_note } => {
+            Event::Leftovers { found, skipped, app_note, locked_app } => {
                 {
                     let mut state = self.state.borrow_mut();
                     let Some(review) = state.review.as_mut() else { return };
                     review.found = found;
-                    review.denied = denied;
+                    review.skipped = skipped;
                     review.app_note = app_note;
                     if app_note.is_some()
                         && let Some(first) = review.found.first_mut()
                     {
                         first.selected = false;
                     }
+                    if locked_app && let Some(first) = review.found.first_mut() {
+                        first.locked = true;
+                    }
+                    review.state = ReviewState::Ready;
+                }
+                self.render();
+            }
+            Event::MoreLeftovers { found, skipped, dirs } => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    let Some(review) = state.review.as_mut() else { return };
+                    merge_found(&mut review.found, found);
+                    review.skipped.update(&dirs, skipped);
                     review.state = ReviewState::Ready;
                 }
                 self.render();
@@ -562,25 +717,52 @@ impl Inner {
                 }
                 self.render();
             }
-            Event::Removed(outcome) => {
-                let mut lines = outcome_lines(&outcome, BIN);
+            Event::Rescanned { scan, dirs } => {
                 {
                     let mut state = self.state.borrow_mut();
+                    state.clutter.scan.merge(scan, &dirs);
+                    state.clutter.state = ClutterState::Results;
+                }
+                self.render();
+            }
+            Event::Removed(outcome, attempted) => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.pending.apply(&attempted, &outcome);
+                    if let Err(e) = state.pending.save(&native::pending_file()) {
+                        eprintln!("saving the list of waiting items failed: {e}");
+                    }
+                    // Still waiting from before, and not part of this try.
+                    let others: Vec<Failure> = state
+                        .pending
+                        .failures()
+                        .into_iter()
+                        .filter(|f| !attempted.iter().any(|r| r.path == f.path))
+                        .collect();
+                    let mut summary =
+                        summarize(&outcome, attempted.len(), BIN, Os::Mac, native::program_name(), &others);
+                    let mut still = outcome.failed.clone();
+                    still.extend(others);
+                    // Access that was thought to be on but did not help needs the restart.
+                    if state.stage == Stage::Granted && still.iter().any(|f| f.reason == Reason::Privacy) {
+                        state.stage = Stage::NeedsRestart;
+                    }
                     let reviewing = state.review.as_ref().is_some_and(|r| matches!(r.state, ReviewState::Removing));
                     if reviewing {
                         let gone = state.review.as_ref().map(|r| r.app.path.clone());
-                        if let Some(path) = gone.filter(|p| outcome.done.iter().any(|d| &d.path == p)) {
+                        if let Some(path) =
+                            gone.filter(|p| outcome.done.iter().any(|d| &d.path == p) || outcome.gone.contains(p))
+                        {
                             state.apps.retain(|a| a.info.path != path);
                         }
                         if let Some(review) = state.review.as_mut() {
-                            if review.denied {
-                                lines.push("Some folders were skipped because macOS keeps them private.".to_owned());
-                            }
-                            review.state = ReviewState::Report(lines);
+                            summary.notes.extend(review.skipped.text("macOS"));
+                            review.state = ReviewState::Report(Report { summary, still });
                         }
                     } else {
-                        state.clutter.state = ClutterState::Report(lines);
+                        state.clutter.state = ClutterState::Report(Report { summary, still });
                     }
+                    state.waiting = false;
                 }
                 self.render();
             }
@@ -642,7 +824,7 @@ impl Inner {
         self.state.borrow_mut().review = Some(Review {
             app: app.clone(),
             found: Vec::new(),
-            denied: false,
+            skipped: Skipped::default(),
             app_note: None,
             running,
             state: ReviewState::Loading,
@@ -652,14 +834,17 @@ impl Inner {
         let home = native::home();
         std::thread::spawn(move || {
             let identity: AppIdentity = app.identity(&others);
-            let (mut found, denied) = find_leftovers(&policy, &mac_places(&home), &identity, &cancel);
+            let (mut found, skipped) = find_leftovers(&policy, &places(&home), &identity, &cancel);
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             let bytes = size.unwrap_or_else(|| measure(&app.path, &cancel).bytes);
             found.insert(0, Found::app(app.path.clone(), bytes));
-            let app_note = policy.authorize(&app.path, Action::Trash).err().map(|r| r.text());
-            post(Slot::Task, generation, Event::Leftovers { found, denied, app_note });
+            // An app that belongs to somebody else is removed with the password, not skipped.
+            let refusal = policy.authorize(&app.path, Action::Trash).err();
+            let locked_app = refusal == Some(blankr_core::cleaner::Refusal::NotYours);
+            let app_note = refusal.filter(|_| !locked_app).map(|r| r.text());
+            post(Slot::Task, generation, Event::Leftovers { found, skipped, app_note, locked_app });
         });
         self.start_quit_timer_if_running();
     }
@@ -725,7 +910,7 @@ impl Inner {
     fn start_scan(&self) {
         let (Some(policy), true) = (native::policy(), true) else {
             self.state.borrow_mut().clutter.state =
-                ClutterState::Report(vec!["The Cleaner couldn't find your home folder, so it did nothing.".into()]);
+                ClutterState::Report(Report::message("The Cleaner couldn't find your home folder, so it did nothing."));
             self.render();
             return;
         };
@@ -749,14 +934,204 @@ impl Inner {
         });
     }
 
-    /// Removes what is ticked, off the main thread, checking every item again first.
-    fn start_removal(&self, requests: Vec<blankr_core::cleaner::Request>) {
+    /// Removes what is ticked, off the main thread, checking every item again first. The
+    /// paths in `announced` were said, in the confirmation, to need the password: if they
+    /// fail for that, the system is asked once for the whole batch.
+    fn start_removal(&self, requests: Vec<Request>, announced: Vec<PathBuf>) {
         let Some(policy) = native::policy() else { return };
         let (generation, cancel) = self.start(Slot::Task);
         std::thread::spawn(move || {
-            let outcome = run(&policy, &requests, &Trasher::new(), &cancel);
-            post(Slot::Task, generation, Event::Removed(outcome));
+            let mut outcome = run(&policy, &requests, &Trasher::new(), &cancel);
+            if !announced.is_empty() {
+                outcome = escalate(&policy, outcome, &FinderElevator, &cancel, &|p| announced.iter().any(|a| a == p));
+            }
+            post(Slot::Task, generation, Event::Removed(outcome, requests));
         });
+    }
+
+    /// After the user pressed "Remove with password": the waiting items that need it, one batch.
+    fn start_password(&self) {
+        let Some(policy) = native::policy() else { return };
+        let failed: Vec<Failure> = {
+            let state = self.state.borrow();
+            let wanted = state.pending.requests_for(Fix::Password, Os::Mac);
+            state.pending.failures().into_iter().filter(|f| wanted.iter().any(|r| r.path == f.path)).collect()
+        };
+        if failed.is_empty() {
+            return;
+        }
+        let attempted: Vec<Request> =
+            failed.iter().map(|f| Request { path: f.path.clone(), size: f.size, action: f.action }).collect();
+        self.begin_job();
+        let (generation, cancel) = self.start(Slot::Task);
+        std::thread::spawn(move || {
+            let outcome =
+                escalate(&policy, Outcome { failed, ..Outcome::default() }, &FinderElevator, &cancel, &|_| true);
+            post(Slot::Task, generation, Event::Removed(outcome, attempted));
+        });
+    }
+
+    /// Tries again with only what is waiting (or only what the button was for).
+    fn start_retry(&self) {
+        let requests = self.state.borrow().pending.requests();
+        if requests.is_empty() {
+            return;
+        }
+        self.begin_job();
+        self.start_removal(requests, Vec::new());
+    }
+
+    /// Shows "Removing..." wherever the last report was.
+    fn begin_job(&self) {
+        let mut state = self.state.borrow_mut();
+        let in_review = state.section == Section::Apps && state.review.is_some();
+        if in_review {
+            if let Some(review) = state.review.as_mut() {
+                review.state = ReviewState::Removing;
+            }
+        } else {
+            state.section = Section::Clutter;
+            state.clutter.state = ClutterState::Removing;
+        }
+    }
+
+    /// Reads again only the folders that were skipped, and merges what is found.
+    fn scan_skipped(&self) {
+        let Some(policy) = native::policy() else { return };
+        let (reviewing, dirs, app) = {
+            let state = self.state.borrow();
+            let reviewing = state.section == Section::Apps && state.review.is_some();
+            let dirs = match (&state.review, reviewing) {
+                (Some(r), true) => r.skipped.dirs.clone(),
+                _ => state.clutter.scan.skipped.dirs.clone(),
+            };
+            (reviewing, dirs, state.review.as_ref().map(|r| (r.app.clone(), state.installed_ids.clone())))
+        };
+        if dirs.is_empty() {
+            return;
+        }
+        let (home, temp) = (native::home(), native::user_temp());
+        let (generation, cancel) = self.start(Slot::Task);
+        if reviewing {
+            let Some((app, others)) = app else { return };
+            if let Some(review) = self.state.borrow_mut().review.as_mut() {
+                review.state = ReviewState::Loading;
+            }
+            std::thread::spawn(move || {
+                let identity = app.identity(&others);
+                let again: Vec<(Location, PathBuf)> =
+                    places(&home).into_iter().filter(|(_, d)| dirs.contains(d)).collect();
+                let (found, skipped) = find_leftovers(&policy, &again, &identity, &cancel);
+                if !cancel.load(Ordering::Relaxed) {
+                    post(Slot::Task, generation, Event::MoreLeftovers { found, skipped, dirs });
+                }
+            });
+        } else {
+            self.state.borrow_mut().clutter.state = ClutterState::Scanning(None);
+            let running = native::running_summary();
+            std::thread::spawn(move || {
+                let (_, ids) = native::list_apps(&home, &cancel);
+                let mut installed = ids;
+                installed.extend(running.iter().filter_map(|r| r.bundle_id.clone()));
+                let installed = unique_ids(installed);
+                let ctx = Context { now: std::time::SystemTime::now(), running: &running, installed_ids: &installed };
+                let scan = scan_mac_only(&policy, &home, temp.as_deref(), &ctx, &cancel, &mut |_| {}, &dirs);
+                if !cancel.load(Ordering::Relaxed) {
+                    post(Slot::Task, generation, Event::Rescanned { scan, dirs });
+                }
+            });
+        }
+        self.render();
+    }
+
+    // Permission help
+
+    /// Looks again, quietly, while the user is being guided. True if something changed.
+    fn recheck_access(&self) -> bool {
+        let stage = self.state.borrow().stage.clone();
+        if !matches!(stage, Stage::Asked | Stage::NeedsRestart) {
+            return false;
+        }
+        if native::disk_access() == Access::Granted {
+            self.state.borrow_mut().stage = Stage::Granted;
+            return true;
+        }
+        false
+    }
+
+    fn act(&self, act: Act) {
+        match act {
+            Act::OpenAccess => {
+                native::open_full_disk_access();
+                self.state.borrow_mut().stage = Stage::Asked;
+            }
+            Act::ShowProgram => native::reveal_program(),
+            Act::Enabled | Act::CheckAgain => {
+                // If it still says no, the change waits for a restart.
+                let stage = if native::disk_access() == Access::Denied { Stage::NeedsRestart } else { Stage::Granted };
+                self.state.borrow_mut().stage = stage;
+            }
+            Act::Restart => return self.restart(false),
+            Act::RestartAnyway => return self.restart(true),
+            Act::NotNow => self.state.borrow_mut().stage = Stage::NeedsRestart,
+            Act::TryAgain | Act::TryWaiting => return self.start_retry_and_draw(),
+            Act::Password => return self.start_password_and_draw(),
+            Act::ScanSkipped => return self.scan_skipped(),
+            Act::DismissWaiting => {
+                let mut state = self.state.borrow_mut();
+                state.pending.clear();
+                state.waiting = false;
+                if let Err(e) = state.pending.save(&native::pending_file()) {
+                    eprintln!("saving the list of waiting items failed: {e}");
+                }
+            }
+        }
+        self.render();
+    }
+
+    fn start_retry_and_draw(&self) {
+        self.start_retry();
+        self.render();
+    }
+
+    fn start_password_and_draw(&self) {
+        self.start_password();
+        self.render();
+    }
+
+    /// Starts this program again so macOS applies Full Disk Access to it. A recording, Keep
+    /// Awake or Cleaning Mode that is running is said out loud first, and the user may wait.
+    fn restart(&self, anyway: bool) {
+        let running = super::with(|app| {
+            let mut running = Vec::new();
+            if app.capture().busy() {
+                running.push("the recording");
+            }
+            if app.tool_on(Id::KeepAwake) {
+                running.push("Keep Awake");
+            }
+            if app.tool_on(Id::Cleaning) {
+                running.push("Cleaning Mode");
+            }
+            running
+        })
+        .unwrap_or_default();
+        if !running.is_empty() && !anyway {
+            let text = format!(
+                "Restarting would end {}. Finish that first, or restart anyway. What is still waiting here is kept.",
+                running.join(" and ")
+            );
+            self.state.borrow_mut().stage = Stage::Busy(text);
+            self.render();
+            return;
+        }
+        // What is waiting was saved when it failed, so the restart loses nothing.
+        if native::relaunch() {
+            super::with(|app| app.quit());
+        } else {
+            self.state.borrow_mut().stage = Stage::NeedsRestart;
+            self.render();
+        }
     }
 
     // Buttons
@@ -772,7 +1147,7 @@ impl Inner {
     fn primary(&self) {
         enum Next {
             Confirm,
-            Remove(Vec<blankr_core::cleaner::Request>),
+            Remove(Vec<Request>, Vec<PathBuf>),
             Scan,
             Done,
             Nothing,
@@ -786,7 +1161,10 @@ impl Inner {
                         review.state = ReviewState::Confirm(String::new(), String::new());
                         Next::Confirm
                     }
-                    ReviewState::Confirm(..) => Next::Remove(review_requests(&review.found)),
+                    ReviewState::Confirm(..) => {
+                        let announced = review.found.iter().filter(|f| f.selected && f.locked).map(|f| f.path.clone());
+                        Next::Remove(review_requests(&review.found), announced.collect())
+                    }
                     ReviewState::Report(_) => Next::Done,
                     _ => Next::Nothing,
                 }
@@ -794,7 +1172,7 @@ impl Inner {
                 match &state.clutter.state {
                     ClutterState::Idle => Next::Scan,
                     ClutterState::Results => Next::Confirm,
-                    ClutterState::Confirm(..) => Next::Remove(state.clutter.scan.requests()),
+                    ClutterState::Confirm(..) => Next::Remove(state.clutter.scan.requests(), Vec::new()),
                     ClutterState::Report(_) => Next::Scan,
                     _ => Next::Nothing,
                 }
@@ -818,7 +1196,7 @@ impl Inner {
                 drop(state);
                 self.render();
             }
-            Next::Remove(requests) => {
+            Next::Remove(requests, announced) => {
                 // An app that is still open must be quit first, however it got here.
                 let open = {
                     let mut state = self.state.borrow_mut();
@@ -835,7 +1213,7 @@ impl Inner {
                 if open {
                     self.start_quit_timer_if_running();
                 } else {
-                    self.start_removal(requests);
+                    self.start_removal(requests, announced);
                 }
                 self.render();
             }
@@ -1047,6 +1425,7 @@ impl Inner {
         if state.section == Section::Apps {
             match &state.review {
                 None => {
+                    self.waiting_rows(&state, &mut out);
                     if state.shown.is_empty() {
                         out.push(note(if state.apps_loaded {
                             "No matching apps in Applications. Apple's own apps are never listed."
@@ -1056,16 +1435,17 @@ impl Inner {
                     }
                     out.extend(state.shown.iter().map(|&i| Row::App(i)));
                 }
-                Some(review) => self.review_rows(review, &mut out),
+                Some(review) => self.review_rows(&state, review, &mut out),
             }
         } else {
-            self.clutter_rows(&state.clutter, &mut out);
+            self.clutter_rows(&state, &mut out);
         }
         let _ = warn;
+        let _ = &state;
         out.into_iter().map(|row| Entry { height: self.height_of(&row), row }).collect()
     }
 
-    fn review_rows(&self, review: &Review, out: &mut Vec<Row>) {
+    fn review_rows(&self, state: &State, review: &Review, out: &mut Vec<Row>) {
         match &review.state {
             ReviewState::Loading => out.push(Row::Note("Looking for leftovers\u{2026}".to_owned(), false)),
             ReviewState::Confirm(title, text) => {
@@ -1073,9 +1453,7 @@ impl Inner {
                 out.push(Row::Note(text.clone(), false));
             }
             ReviewState::Removing => out.push(Row::Note("Moving to the Trash\u{2026}".to_owned(), false)),
-            ReviewState::Report(lines) => {
-                out.extend(lines.iter().map(|l| Row::Note(l.clone(), false)));
-            }
+            ReviewState::Report(report) => self.report_rows(state, report, out),
             ReviewState::Ready => {
                 if review.running {
                     out.push(Row::Quit(format!("{} is open. Quit it before removing it.", review.app.name)));
@@ -1096,6 +1474,14 @@ impl Inner {
                                     false,
                                 ));
                             }
+                            Class::Background => {
+                                out.push(Row::Head("Background services".to_owned(), String::new()));
+                                out.push(Row::Note(
+                                    "These keep running for every user of this Mac. Not ticked: remove them only if the app is gone for good. They stop working at the next restart."
+                                        .to_owned(),
+                                    true,
+                                ));
+                            }
                             Class::MayHoldData => {
                                 out.push(Row::Head("May contain your data".to_owned(), String::new()));
                                 out.push(Row::Note(
@@ -1114,22 +1500,33 @@ impl Inner {
                         out.push(Row::Note(format!("{why} Drag the app to the Trash in Finder instead."), true));
                     }
                 }
+                if review.found.iter().any(|f| f.locked && f.selected) {
+                    out.push(Row::Note(
+                        "Items with a lock belong to another user or the administrator. Your password is asked once, by macOS, after you confirm."
+                            .to_owned(),
+                        false,
+                    ));
+                }
                 if review.found.len() == 1 && review.app_note.is_none() {
                     out.push(Row::Note("No leftover files were found.".to_owned(), false));
                 }
-                if review.denied {
-                    out.push(Row::Note(
-                        "Some folders were skipped because macOS keeps them private.".to_owned(),
-                        false,
-                    ));
+                if let Some(text) = review.skipped.text("macOS") {
+                    out.push(Row::Note(text, false));
+                    let why = format!(
+                        "Full Disk Access lets {} read these folders. It is only needed for them.",
+                        native::program_name()
+                    );
+                    self.access_rows(state, &why, Act::ScanSkipped, out);
                 }
             }
         }
     }
 
-    fn clutter_rows(&self, clutter: &Clutter, out: &mut Vec<Row>) {
+    fn clutter_rows(&self, state: &State, out: &mut Vec<Row>) {
+        let clutter = &state.clutter;
         match &clutter.state {
             ClutterState::Idle => {
+                self.waiting_rows(state, out);
                 out.push(Row::Head("Free up disk space".to_owned(), String::new()));
                 out.push(Row::Note(
                     "Looks for app caches, temporary files, old logs, crash reports, what is in the Trash and leftovers of apps you removed. Nothing is changed until you press Clean and confirm.".to_owned(),
@@ -1143,7 +1540,7 @@ impl Inner {
                 out.push(Row::Head(title.clone(), String::new()));
                 out.push(Row::Note(text.clone(), false));
             }
-            ClutterState::Report(lines) => out.extend(lines.iter().map(|l| Row::Note(l.clone(), false))),
+            ClutterState::Report(report) => self.report_rows(state, report, out),
             ClutterState::Results => {
                 let scan = &clutter.scan;
                 let mut any = false;
@@ -1173,11 +1570,13 @@ impl Inner {
                     out.push(Row::Note("Nothing to clean right now.".to_owned(), false));
                 }
                 out.push(Row::Note(format!("About {} found in all.", format_size(scan.found_bytes())), false));
-                if scan.skipped_private {
-                    out.push(Row::Note(
-                        "Some folders were skipped because macOS keeps them private.".to_owned(),
-                        false,
-                    ));
+                if let Some(text) = scan.skipped.text("macOS") {
+                    out.push(Row::Note(text, false));
+                    let why = format!(
+                        "Full Disk Access lets {} read these folders. It is only needed for them.",
+                        native::program_name()
+                    );
+                    self.access_rows(state, &why, Act::ScanSkipped, out);
                 }
                 if scan.cancelled {
                     out.push(Row::Note("The scan was stopped early.".to_owned(), false));
@@ -1186,9 +1585,101 @@ impl Inner {
         }
     }
 
+    /// "N items from your last cleanup are still waiting."
+    fn waiting_rows(&self, state: &State, out: &mut Vec<Row>) {
+        if state.waiting && !state.pending.is_empty() {
+            out.push(Row::Note(waiting_text(state.pending.len()), true));
+            out.push(Row::Actions(vec![Act::TryWaiting, Act::DismissWaiting]));
+        }
+    }
+
+    /// Full Disk Access, step by step. Offered only here, after something needed it.
+    fn access_rows(&self, state: &State, why: &str, when_granted: Act, out: &mut Vec<Row>) {
+        let program = native::program_name();
+        match &state.stage {
+            Stage::Idle => {
+                out.push(Row::Note(why.to_owned(), false));
+                out.push(Row::Actions(vec![Act::OpenAccess]));
+            }
+            Stage::Asked => {
+                let helper = if blankr_ui::product().has_editor {
+                    format!(" It is the menu bar helper inside the {} app.", blankr_ui::product().name)
+                } else {
+                    String::new()
+                };
+                out.push(Row::Note(
+                    format!(
+                        "1. In System Settings, choose Privacy & Security, then Full Disk Access.\n2. Switch on \u{201c}{program}\u{201d}.{helper} If it is not in the list, press + and add it, or use Show in Finder and drag it in.\n3. Come back here and press I've turned it on."
+                    ),
+                    false,
+                ));
+                out.push(Row::Actions(vec![Act::OpenAccess, Act::ShowProgram]));
+                out.push(Row::Actions(vec![Act::Enabled]));
+            }
+            Stage::Granted => {
+                out.push(Row::Note(format!("Full Disk Access is on for {program}."), false));
+                out.push(Row::Actions(vec![when_granted]));
+            }
+            Stage::NeedsRestart => {
+                out.push(Row::Note(
+                    format!(
+                        "macOS gives {program} this access only after it restarts. Nothing here is lost: what is waiting is kept."
+                    ),
+                    false,
+                ));
+                out.push(Row::Actions(vec![Act::Restart, Act::CheckAgain]));
+            }
+            Stage::Busy(text) => {
+                out.push(Row::Note(text.clone(), true));
+                out.push(Row::Actions(vec![Act::RestartAnyway, Act::NotNow]));
+            }
+        }
+    }
+
+    /// What was removed and what is still there, with the one thing that can help each kind.
+    fn report_rows(&self, state: &State, report: &Report, out: &mut Vec<Row>) {
+        let summary = &report.summary;
+        out.push(Row::Title(summary.headline.clone()));
+        if !summary.removed.is_empty() {
+            out.push(Row::Head("Removed".to_owned(), String::new()));
+            out.extend(summary.removed.iter().map(|r| Row::Line(r.clone())));
+            if summary.removed_more > 0 {
+                out.push(Row::Line(format!("and {} more", summary.removed_more)));
+            }
+        }
+        if !report.still.is_empty() {
+            out.push(Row::Head("Still here".to_owned(), String::new()));
+            out.extend((0..report.still.len()).map(Row::Still));
+        }
+        out.extend(summary.notes.iter().map(|n| Row::Note(n.clone(), false)));
+        for fix in &summary.fixes {
+            match fix.fix {
+                Fix::FullDiskAccess => self.access_rows(state, &fix.why, Act::TryAgain, out),
+                Fix::Password => {
+                    out.push(Row::Note(fix.why.clone(), false));
+                    out.push(Row::Actions(vec![Act::Password]));
+                }
+            }
+        }
+        // Try again is for what a second go can help: not what waits for a permission.
+        let retry =
+            report.still.iter().any(|f| matches!(f.reason, Reason::InUse | Reason::ReadOnly | Reason::Other(_)));
+        if retry {
+            out.push(Row::Actions(vec![Act::TryAgain]));
+        }
+    }
+
     fn height_of(&self, row: &Row) -> f64 {
         match row {
             Row::Head(..) => 28.0,
+            Row::Title(text) => wrapped(text, CELL - 8.0, 13.0).1 + 10.0,
+            Row::Line(_) => 18.0,
+            Row::Still(i) => {
+                let state = self.state.borrow();
+                let text = self.still_of(&state, *i).map(|f| f.reason.text(Os::Mac)).unwrap_or_default();
+                wrapped(&text, CELL - 8.0, 10.5).1 + 44.0
+            }
+            Row::Actions(_) => 34.0,
             Row::Group { .. } => 26.0,
             Row::App(_) => 40.0,
             Row::Found(_) => 42.0,
@@ -1238,6 +1729,53 @@ impl Inner {
                 size.setAlignment(NSTextAlignment::Right);
                 size.setFrame(rect(CELL - 76.0, 5.0, 72.0, 16.0));
                 cell.addSubview(&size);
+            }
+            Row::Title(text) => {
+                let (field, h) = wrapped(text, CELL - 8.0, 13.0);
+                field.setFont(Some(&font(13.0, semibold)));
+                field.setTextColor(Some(&NSColor::labelColor()));
+                field.setFrame(rect(4.0, 4.0, CELL - 8.0, h));
+                cell.addSubview(&field);
+            }
+            Row::Line(text) => {
+                let line = label(&format!("\u{2022} {text}"), &font(11.0, regular), &NSColor::secondaryLabelColor());
+                line.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
+                line.setFrame(rect(8.0, 1.0, CELL - 12.0, 15.0));
+                cell.addSubview(&line);
+            }
+            Row::Still(index) => {
+                let failure = self.still_of(&state, *index)?;
+                let name = label(&failure.name(), &font(13.0, regular), &NSColor::labelColor());
+                name.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
+                name.setFrame(rect(4.0, 2.0, CELL - 8.0, 17.0));
+                cell.addSubview(&name);
+                let parent = failure.path.parent().map(|p| tilde(&p.to_string_lossy())).unwrap_or_default();
+                let place = label(&parent, &font(10.5, regular), &NSColor::tertiaryLabelColor());
+                place.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
+                place.setFrame(rect(4.0, 19.0, CELL - 8.0, 14.0));
+                cell.addSubview(&place);
+                let (reason, h) = wrapped(&failure.reason.text(Os::Mac), CELL - 8.0, 10.5);
+                let colour = if failure.reason.fix(Os::Mac).is_some() {
+                    NSColor::systemOrangeColor()
+                } else {
+                    NSColor::secondaryLabelColor()
+                };
+                reason.setTextColor(Some(&colour));
+                reason.setFrame(rect(4.0, 34.0, CELL - 8.0, h));
+                cell.addSubview(&reason);
+                cell.setToolTip(Some(&ns(&failure.path.to_string_lossy())));
+            }
+            Row::Actions(acts) => {
+                let mut x = 4.0;
+                for act in acts {
+                    let index = Act::ALL.iter().position(|a| a == act).unwrap_or(0);
+                    let button = button(act.label(), sel!(blankrAct:), &self.list);
+                    button.setTag(index as isize);
+                    let width = 22.0 + 6.4 * act.label().chars().count() as f64;
+                    button.setFrame(rect(x, 4.0, width, 24.0));
+                    cell.addSubview(&button);
+                    x += width + 6.0;
+                }
             }
             Row::Note(text, warning) => {
                 let color = if *warning { NSColor::systemOrangeColor() } else { NSColor::secondaryLabelColor() };
@@ -1296,11 +1834,20 @@ impl Inner {
                 name.setFrame(rect(26.0, 4.0, CELL - 120.0, 17.0));
                 cell.addSubview(&name);
                 let parent = found.path.parent().map(|p| tilde(&p.to_string_lossy())).unwrap_or_default();
-                let sub = label(
-                    &format!("{}  \u{b7}  {parent}", found.what),
-                    &font(10.5, regular),
-                    &NSColor::secondaryLabelColor(),
-                );
+                let place = if found.locked {
+                    format!("{}  \u{b7}  needs your password  \u{b7}  {parent}", found.what)
+                } else {
+                    format!("{}  \u{b7}  {parent}", found.what)
+                };
+                if found.locked {
+                    // SAFETY: AppKit's weight constant.
+                    let lock = symbol("lock.fill", 10.0, unsafe { NSFontWeightRegular });
+                    let mark = NSImageView::new(mtm());
+                    mark.setImage(lock.as_deref());
+                    mark.setFrame(rect(CELL - 114.0, 7.0, 12.0, 12.0));
+                    cell.addSubview(&mark);
+                }
+                let sub = label(&place, &font(10.5, regular), &NSColor::secondaryLabelColor());
                 sub.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
                 sub.setFrame(rect(26.0, 22.0, CELL - 70.0, 14.0));
                 cell.addSubview(&sub);
@@ -1329,6 +1876,18 @@ impl Inner {
             }
         }
         Some(Retained::into_super(cell))
+    }
+
+    /// The failure the report on screen lists at `index`.
+    fn still_of<'a>(&self, state: &'a State, index: usize) -> Option<&'a Failure> {
+        let report = match (&state.review, state.section) {
+            (Some(Review { state: ReviewState::Report(report), .. }), Section::Apps) => Some(report),
+            _ => match &state.clutter.state {
+                ClutterState::Report(report) => Some(report),
+                _ => None,
+            },
+        };
+        report?.still.get(index)
     }
 
     fn icon_for(&self, app: &AppInfo) -> Option<Retained<NSImage>> {
@@ -1388,7 +1947,8 @@ fn tilde(path: &str) -> String {
 
 /// Test builds only: `BLANKR_TEST_CLEANER=dir;step,step,...` drives the tab and saves
 /// pictures of it, so that it can be checked without a person clicking. Steps: `shot:name`,
-/// `section:apps|clutter`, `sort:size|name`, `review:App name`, `scan`, `back`.
+/// `section:apps|clutter`, `sort:size|name`, `review:App name`, `scan`, `back`, `primary`,
+/// `secondary`, `tickall`, `bottom`, `act:OpenAccess` (or any other button's name) and `stage:granted|idle`.
 #[cfg(feature = "test-hooks")]
 fn test_script() {
     thread_local!(static STARTED: Cell<bool> = const { Cell::new(false) });
@@ -1428,6 +1988,27 @@ fn run_step(dir: String, steps: Vec<String>, at: usize) {
                 }
                 "scan" => i.start_scan(),
                 "back" => i.leave_review(),
+                "bottom" => {
+                    let rows = i.state.borrow().entries.len() as isize;
+                    i.table.scrollRowToVisible(rows - 1);
+                }
+                "tickall" => {
+                    if let Some(review) = i.state.borrow_mut().review.as_mut() {
+                        review.found.iter_mut().for_each(|f| f.selected = true);
+                    }
+                    i.render();
+                }
+                "primary" => i.primary(),
+                "secondary" => i.secondary(),
+                "act" => {
+                    if let Some(act) = Act::from_name(value) {
+                        i.act(act);
+                    }
+                }
+                "stage" => {
+                    i.state.borrow_mut().stage = if value == "granted" { Stage::Granted } else { Stage::Idle };
+                    i.render();
+                }
                 _ => {}
             }
         }

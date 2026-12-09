@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use blankr_core::cleaner::{
-    Action, AppIdentity, Category, CategoryResult, Context, Found, Item, Outcome, Request, Scan, confirm_apps,
-    confirm_clutter, find_leftovers, format_size, outcome_lines, review_requests, run, scan_windows, selected_bytes,
-    windows_places,
+    Action, AppIdentity, Category, CategoryResult, Context, Failure, Found, Item, Os, Outcome, Pending, Reason,
+    Request, Scan, confirm_apps, confirm_clutter, find_leftovers, format_size, review_requests, run, scan_windows,
+    selected_bytes, summarize, windows_places,
 };
 use blankr_core::theme::{ACCENT, Rgba, SECONDARY_TEXT, TEXT, rgb};
 use blankr_ui::win::windows::Win32::Foundation::HWND;
@@ -82,10 +82,10 @@ enum ClutterState {
 enum Event {
     Programs(Vec<Program>),
     UninstallerEnded,
-    Leftovers(Vec<Found>, bool),
+    Leftovers(Vec<Found>, blankr_core::cleaner::Skipped),
     Progress(Category),
     Scanned(Scan),
-    Removed(Outcome),
+    Removed(Outcome, Vec<Request>),
     Failed(String),
 }
 
@@ -97,6 +97,8 @@ struct State {
     review: Option<Review>,
     clutter: ClutterState,
     scan: Scan,
+    /// What could not be removed and is still there, for "Try again" (kept for the visit).
+    pending: Pending,
     /// What the Recycle Bin held when it was last read.
     generation: u64,
     cancel: Arc<AtomicBool>,
@@ -132,6 +134,7 @@ impl CleanerView {
                 review: None,
                 clutter: ClutterState::Idle,
                 scan: Scan::default(),
+                pending: Pending::default(),
                 generation: 0,
                 cancel: Arc::default(),
                 inbox: None,
@@ -257,7 +260,8 @@ fn handle(state: &Rc<RefCell<State>>, event: Event) {
                 review.step = Step::Choose;
             }
         }
-        Event::Leftovers(found, denied) => {
+        Event::Leftovers(found, skipped) => {
+            let denied = !skipped.is_empty();
             if let Some(review) = s.review.as_mut() {
                 review.found = found;
                 review.denied = denied;
@@ -273,8 +277,12 @@ fn handle(state: &Rc<RefCell<State>>, event: Event) {
             s.scan = scan;
             s.clutter = ClutterState::Results;
         }
-        Event::Removed(outcome) => {
-            let mut lines = outcome_lines(&outcome, BIN);
+        Event::Removed(outcome, attempted) => {
+            s.pending.apply(&attempted, &outcome);
+            let others: Vec<Failure> =
+                s.pending.failures().into_iter().filter(|f| !attempted.iter().any(|r| r.path == f.path)).collect();
+            let summary = summarize(&outcome, attempted.len(), BIN, Os::Windows, "", &others);
+            let mut lines = summary.lines();
             if let Some(review) = s.review.as_mut().filter(|r| matches!(r.step, Step::Removing)) {
                 if review.denied {
                     lines.push("Some folders could not be read.".to_owned());
@@ -394,12 +402,17 @@ fn start_removal(requests: Vec<Request>) {
                     size: request.size,
                     action: Action::Delete,
                 }),
-                Err(reason) => {
-                    outcome.failed.push(blankr_core::cleaner::Failure { path: request.path.clone(), reason })
-                }
+                Err(message) => outcome.failed.push(Failure {
+                    path: request.path.clone(),
+                    reason: Reason::Other(message),
+                    size: request.size,
+                    action: Action::Delete,
+                }),
             }
         }
-        let _ = sender.send((generation, Event::Removed(outcome)));
+        let mut attempted = items;
+        attempted.extend(bin);
+        let _ = sender.send((generation, Event::Removed(outcome, attempted)));
     });
 }
 
@@ -522,6 +535,28 @@ fn confirm_removal(apps: bool) {
     });
 }
 
+/// "Try again": only what could not be removed, each checked again by the policy.
+fn retry_failed() {
+    act(|| {
+        let Some(state) = shared() else { return };
+        let requests = state.borrow().pending.requests();
+        if requests.is_empty() {
+            return;
+        }
+        {
+            let mut s = state.borrow_mut();
+            match s.review.as_mut().filter(|r| matches!(r.step, Step::Report(_))) {
+                Some(review) => review.step = Step::Removing,
+                None => {
+                    s.section = Section::Clutter;
+                    s.clutter = ClutterState::Removing;
+                }
+            }
+        }
+        start_removal(requests);
+    });
+}
+
 fn back_from_confirm(apps: bool) {
     act(move || {
         if apps {
@@ -610,7 +645,7 @@ fn fill(c: &mut Column, state: &State) {
     match state.section {
         Section::Apps => match &state.review {
             None => program_list(c, state),
-            Some(review) => review_page(c, review),
+            Some(review) => review_page(c, review, !state.pending.is_empty()),
         },
         Section::Clutter => clutter_page(c, state),
     }
@@ -677,7 +712,7 @@ fn program_list(c: &mut Column, state: &State) {
     note(c, "Sizes are what each program's installer reported. Windows' own components are not listed.", small());
 }
 
-fn review_page(c: &mut Column, review: &Review) {
+fn review_page(c: &mut Column, review: &Review, can_retry: bool) {
     let width = c.width() - 2.0 * MARGIN;
     let top = c.y;
     if !matches!(review.step, Step::Uninstalling | Step::Removing | Step::Searching) {
@@ -768,6 +803,10 @@ fn review_page(c: &mut Column, review: &Review) {
             for line in lines {
                 note(c, line, body());
             }
+            if can_retry {
+                c.button("Try again", MARGIN - 8.0, plain, retry_failed);
+                c.y += 30.0;
+            }
             c.button("Done", MARGIN - 8.0, plain, leave_review);
             c.y += 30.0;
         }
@@ -816,6 +855,10 @@ fn clutter_page(c: &mut Column, state: &State) {
             for line in lines {
                 note(c, line, body());
             }
+            if !state.pending.is_empty() {
+                c.button("Try again", MARGIN - 8.0, plain, retry_failed);
+                c.y += 30.0;
+            }
             c.button("Scan again", MARGIN - 8.0, plain, || act(start_scan));
             c.y += 32.0;
         }
@@ -863,7 +906,7 @@ fn results(c: &mut Column, state: &State) {
         note(c, "Nothing to clean right now.", body());
     }
     note(c, &format!("About {} found in all.", format_size(state.scan.found_bytes())), small());
-    if state.scan.skipped_private {
+    if state.scan.skipped_private() {
         note(c, "Some folders were skipped because Windows keeps them private.", small());
     }
 }

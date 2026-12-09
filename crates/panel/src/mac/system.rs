@@ -125,6 +125,17 @@ pub fn open_privacy_settings() {
     open_settings("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension");
 }
 
+/// System Settings at Full Disk Access. The address works from macOS 13 to the newest; if
+/// the system does not understand it, the Privacy & Security page opens instead.
+#[cfg_attr(feature = "test-hooks", allow(dead_code))]
+pub fn open_full_disk_access() {
+    let opened = NSURL::URLWithString(&ns("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"))
+        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
+    if !opened {
+        open_privacy_settings();
+    }
+}
+
 pub fn open_accessibility_settings() {
     open_settings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
 }

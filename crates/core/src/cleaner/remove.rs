@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::access::{Reason, errno_of};
 use super::safety::{Action, Policy, Refusal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +18,31 @@ pub struct Request {
 /// The one thing this crate cannot do by itself: put an item in the system's Trash.
 /// Deleting what is already in the Trash is done here, with the standard library.
 pub trait Remover {
-    fn trash(&self, path: &Path) -> Result<(), String>;
+    fn trash(&self, path: &Path) -> Result<(), RemoveError>;
+}
+
+/// What the system said when it would not remove something.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoveError {
+    /// The error number, where the system gave one.
+    pub errno: Option<i32>,
+    pub message: String,
+}
+
+impl RemoveError {
+    pub fn new(message: impl Into<String>) -> RemoveError {
+        RemoveError { errno: None, message: message.into() }
+    }
+
+    pub fn with_errno(errno: Option<i32>, message: impl Into<String>) -> RemoveError {
+        RemoveError { errno, message: message.into() }
+    }
+}
+
+impl From<&str> for RemoveError {
+    fn from(message: &str) -> RemoveError {
+        RemoveError::new(message)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,19 +52,33 @@ pub struct Done {
     pub action: Action,
 }
 
+/// One item that is still there, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub path: PathBuf,
-    pub reason: String,
+    pub reason: Reason,
+    /// As measured when it was found.
+    pub size: u64,
+    pub action: Action,
+}
+
+impl Failure {
+    pub fn name(&self) -> String {
+        self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub done: Vec<Done>,
     pub failed: Vec<Failure>,
-    /// Items that were no longer there, which is not a failure.
-    pub gone: usize,
+    /// Items that were no longer there, which is not a failure (and counts as done).
+    pub gone: Vec<PathBuf>,
     pub cancelled: bool,
+    /// The administrator's password was asked for and the user said no.
+    pub declined: bool,
+    /// Items not looked at because the job was stopped.
+    pub skipped: Vec<Request>,
 }
 
 impl Outcome {
@@ -49,6 +88,11 @@ impl Outcome {
 
     pub fn deleted_bytes(&self) -> u64 {
         self.sum(Action::Delete)
+    }
+
+    /// Everything that was asked for and is now gone: removed now, or already not there.
+    pub fn resolved(&self) -> usize {
+        self.done.len() + self.gone.len()
     }
 
     pub fn count(&self, action: Action) -> usize {
@@ -64,22 +108,28 @@ impl Outcome {
 /// item never stops the others; `cancel` does (between items).
 pub fn run(policy: &Policy, requests: &[Request], remover: &dyn Remover, cancel: &AtomicBool) -> Outcome {
     let mut outcome = Outcome::default();
-    for request in requests {
+    for (at, request) in requests.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             outcome.cancelled = true;
+            outcome.skipped = requests[at..].to_vec();
             break;
         }
-        let fail = |outcome: &mut Outcome, reason: String| {
-            outcome.failed.push(Failure { path: request.path.clone(), reason });
+        let fail = |outcome: &mut Outcome, reason: Reason| {
+            outcome.failed.push(Failure {
+                path: request.path.clone(),
+                reason,
+                size: request.size,
+                action: request.action,
+            });
         };
         match policy.authorize(&request.path, request.action) {
             Ok(()) => {}
             Err(Refusal::Gone) => {
-                outcome.gone += 1;
+                outcome.gone.push(request.path.clone());
                 continue;
             }
             Err(refusal) => {
-                fail(&mut outcome, refusal.text().to_owned());
+                fail(&mut outcome, reason_for(refusal));
                 continue;
             }
         }
@@ -91,20 +141,31 @@ pub fn run(policy: &Policy, requests: &[Request], remover: &dyn Remover, cancel:
             Ok(()) => {
                 outcome.done.push(Done { path: request.path.clone(), size: request.size, action: request.action })
             }
-            Err(reason) => fail(&mut outcome, reason),
+            Err(error) => match policy.diagnose(&request.path, error.errno, &error.message) {
+                Reason::Gone => outcome.gone.push(request.path.clone()),
+                reason => fail(&mut outcome, reason),
+            },
         }
     }
     outcome
 }
 
+/// What a refusal by the gate is called in a report.
+pub fn reason_for(refusal: Refusal) -> Reason {
+    match refusal {
+        Refusal::NotYours => Reason::NeedsAdmin,
+        Refusal::SystemProtected => Reason::SystemProtected,
+        Refusal::Gone => Reason::Gone,
+        other => Reason::Kept(other.text().to_owned()),
+    }
+}
+
 /// Deletes a file, a link (not what it points to) or a folder with everything in it.
-fn delete(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+fn delete(path: &Path) -> Result<(), RemoveError> {
+    let fail = |e: std::io::Error| RemoveError::with_errno(errno_of(&e), e.to_string());
+    let meta = fs::symlink_metadata(path).map_err(fail)?;
     let result = if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-    result.map_err(|e| match e.kind() {
-        std::io::ErrorKind::PermissionDenied => "macOS or Windows did not allow it.".to_owned(),
-        _ => e.to_string(),
-    })
+    result.map_err(fail)
 }
 
 #[cfg(test)]
@@ -117,10 +178,11 @@ mod tests {
     struct FakeTrash(PathBuf, RefCell<Vec<PathBuf>>);
 
     impl Remover for FakeTrash {
-        fn trash(&self, path: &Path) -> Result<(), String> {
+        fn trash(&self, path: &Path) -> Result<(), RemoveError> {
             self.1.borrow_mut().push(path.to_path_buf());
-            fs::create_dir_all(&self.0).map_err(|e| e.to_string())?;
-            fs::rename(path, self.0.join(path.file_name().unwrap())).map_err(|e| e.to_string())
+            let fail = |e: std::io::Error| RemoveError::with_errno(e.raw_os_error(), e.to_string());
+            fs::create_dir_all(&self.0).map_err(fail)?;
+            fs::rename(path, self.0.join(path.file_name().unwrap())).map_err(fail)
         }
     }
 
@@ -198,7 +260,7 @@ mod tests {
         assert_eq!(outcome.count(Action::Delete), 2);
         assert_eq!(outcome.deleted_bytes(), 2000);
         assert_eq!(outcome.failed.len(), 1, "the cache may not be deleted, only trashed");
-        assert_eq!(outcome.gone, 1, "the second request for the same file finds it gone");
+        assert_eq!(outcome.gone.len(), 1, "the second request for the same file finds it gone");
         assert!(!old.exists() && !folder.exists() && cache.exists());
     }
 
@@ -259,5 +321,70 @@ mod tests {
             run(&policy, &[request(cache_root.join("com.foo.A"), Action::Trash)], &fake, &AtomicBool::new(false));
         assert_eq!(outcome.failed.len(), 1);
         assert!(victim.exists());
+    }
+
+    /// Fails every request in a way the test chooses.
+    struct Failing(RemoveError);
+
+    impl Remover for Failing {
+        fn trash(&self, _: &Path) -> Result<(), RemoveError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn failures_carry_their_class_size_and_action() {
+        let (tree, policy, _) = setup("remove-classes");
+        let container = tree.home_file("Library/Containers/com.foo.Bar/x", b"x").parent().unwrap().to_path_buf();
+        let cache = tree.home_file("Library/Caches/com.foo.Bar/x", b"x").parent().unwrap().to_path_buf();
+        let go = |error: RemoveError, path: &PathBuf| {
+            run(&policy, &[request(path.clone(), Action::Trash)], &Failing(error), &AtomicBool::new(false))
+        };
+        let o = go(RemoveError::with_errno(Some(1), "Operation not permitted"), &container);
+        assert_eq!(o.failed[0].reason, Reason::Privacy);
+        assert_eq!((o.failed[0].size, o.failed[0].action), (1000, Action::Trash));
+        let o = go(RemoveError::with_errno(Some(13), "Permission denied"), &cache);
+        assert_eq!(o.failed[0].reason, Reason::NeedsAdmin);
+        let o = go(RemoveError::with_errno(Some(16), "Resource busy"), &cache);
+        assert_eq!(o.failed[0].reason, Reason::InUse);
+        let o = go(RemoveError::new("The disk is on fire."), &cache);
+        assert_eq!(o.failed[0].reason, Reason::Other("The disk is on fire.".into()));
+        // Gone by the time it was tried: done, not failed.
+        let o = go(RemoveError::with_errno(Some(2), "No such file"), &cache);
+        assert!(o.failed.is_empty() && o.gone == vec![cache.clone()]);
+        // What the gate refuses is "kept", and what is not the user's needs a password.
+        let o = run(
+            &policy,
+            &[request(tree.home().join("Documents"), Action::Trash)],
+            &Failing(RemoveError::new("x")),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(o.failed[0].reason, Reason::Kept(_)));
+    }
+
+    #[test]
+    fn a_stopped_run_lists_what_it_did_not_reach() {
+        let (tree, policy, fake) = setup("remove-unreached");
+        let a = tree.home_file("Library/Caches/com.foo.A/x", b"x").parent().unwrap().to_path_buf();
+        let b = tree.home_file("Library/Caches/com.foo.B/x", b"x").parent().unwrap().to_path_buf();
+        let o = run(
+            &policy,
+            &[request(a, Action::Trash), request(b.clone(), Action::Trash)],
+            &fake,
+            &AtomicBool::new(true),
+        );
+        assert!(o.cancelled && o.skipped.len() == 2 && o.done.is_empty() && b.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn items_owned_by_someone_else_are_reported_as_needing_a_password() {
+        let (tree, policy, fake) = setup("remove-theirs");
+        let cache = tree.home_file("Library/Caches/com.foo.A/x", b"x").parent().unwrap().to_path_buf();
+        let strange =
+            Policy::new(policy.roots().to_vec(), &[], Some(crate::cleaner::current_uid().unwrap().wrapping_add(1)));
+        let o = run(&strange, &[request(cache.clone(), Action::Trash)], &fake, &AtomicBool::new(false));
+        assert_eq!(o.failed[0].reason, Reason::NeedsAdmin);
+        assert!(fake.1.borrow().is_empty() && cache.exists(), "not even tried without the password");
     }
 }

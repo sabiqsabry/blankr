@@ -7,13 +7,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use blankr_core::cleaner::{AppIdentity, Policy, Remover, RunningApp, plausible_mac_temp};
+use blankr_core::cleaner::{
+    Access, AppIdentity, DiskReader, ElevationError, Elevator, PENDING_FILE, Policy, RemoveError, Remover, RunningApp,
+    finder_arguments, full_disk_access, parse_failure, plausible_mac_temp,
+};
 use blankr_ui::mac::{app_id, bundle_id, ns};
 use blankr_ui::product;
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use objc2_foundation::{NSArray, NSBundle, NSFileManager, NSHomeDirectory, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSBundle, NSError, NSFileManager, NSHomeDirectory, NSString, NSURL, NSUnderlyingErrorKey,
+};
 
 /// An application found in /Applications or ~/Applications.
 #[derive(Debug, Clone)]
@@ -72,7 +78,7 @@ pub fn policy() -> Option<Policy> {
         id.as_str(),
         bundle.as_str(),
     ];
-    Policy::mac(&home(), user_temp().as_deref(), &own)
+    Policy::mac_with_system(&home(), user_temp().as_deref(), &own)
 }
 
 fn string_for(bundle: &NSBundle, key: &str) -> Option<String> {
@@ -173,6 +179,21 @@ pub fn reveal(path: &Path) {
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
 }
 
+/// The POSIX error number inside a Cocoa error, if it carries one.
+fn errno_of(error: &NSError) -> Option<i32> {
+    let mut error: Retained<NSError> = error.retain();
+    for _ in 0..4 {
+        if error.domain().to_string() == "NSPOSIXErrorDomain" {
+            return i32::try_from(error.code()).ok();
+        }
+        // SAFETY: a constant key of Foundation's.
+        let key = unsafe { NSUnderlyingErrorKey };
+        let under: Retained<AnyObject> = error.userInfo().objectForKey(key)?;
+        error = under.downcast::<NSError>().ok()?;
+    }
+    None
+}
+
 /// Moves items to the Trash with `NSFileManager`, so they can be put back.
 pub struct Trasher(Retained<NSFileManager>);
 
@@ -184,9 +205,153 @@ impl Trasher {
 }
 
 impl Remover for Trasher {
-    fn trash(&self, path: &Path) -> Result<(), String> {
+    fn trash(&self, path: &Path) -> Result<(), RemoveError> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(error) = test_failure(path) {
+            return Err(error);
+        }
+        // Test builds move into a folder of their own instead of the real Trash.
+        #[cfg(feature = "test-hooks")]
+        if let Ok(folder) = std::env::var("BLANKR_TEST_TRASH") {
+            let mut target = Path::new(&folder).join(path.file_name().unwrap_or_default());
+            while target.exists() {
+                target.as_mut_os_string().push("-again");
+            }
+            let _ = fs::create_dir_all(&folder);
+            return fs::rename(path, target).map_err(|e| RemoveError::with_errno(e.raw_os_error(), e.to_string()));
+        }
         let text = path.to_str().ok_or("The name can't be read.")?;
         let url = NSURL::fileURLWithPath(&ns(text));
-        self.0.trashItemAtURL_resultingItemURL_error(&url, None).map_err(|e| e.localizedDescription().to_string())
+        self.0
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|e| RemoveError::with_errno(errno_of(&e), e.localizedDescription().to_string()))
+    }
+}
+
+/// Test builds only: `BLANKR_TEST_TRASH=folder` stands in for the Trash, and `BLANKR_TEST_REMOVE_ERRNO=1` makes every item in a "Containers" folder
+/// fail with that error number, as macOS does without Full Disk Access (until the file
+/// named by `BLANKR_TEST_FDA_FILE` exists, which stands for access having been granted).
+#[cfg(feature = "test-hooks")]
+fn test_failure(path: &Path) -> Option<RemoveError> {
+    let errno: i32 = std::env::var("BLANKR_TEST_REMOVE_ERRNO").ok()?.parse().ok()?;
+    let granted = std::env::var("BLANKR_TEST_FDA_FILE").is_ok_and(|f| Path::new(&f).exists());
+    (!granted && path.to_string_lossy().contains("/Containers/"))
+        .then(|| RemoveError::with_errno(Some(errno), "Operation not permitted"))
+}
+
+// Full Disk Access
+
+/// Whether this program may look into what macOS keeps private. A quiet read of a folder
+/// that macOS refuses without asking anybody.
+pub fn disk_access() -> Access {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(file) = std::env::var("BLANKR_TEST_FDA_FILE") {
+        return if Path::new(&file).exists() { Access::Granted } else { Access::Denied };
+    }
+    full_disk_access(&home(), &DiskReader)
+}
+
+/// Opens System Settings at Full Disk Access, or at Privacy & Security if that address is
+/// not understood.
+pub fn open_full_disk_access() {
+    #[cfg(feature = "test-hooks")]
+    {
+        eprintln!("test: would open Full Disk Access settings");
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    super::super::system::open_full_disk_access();
+}
+
+/// The name System Settings lists this program by, for the steps to follow.
+pub fn program_name() -> &'static str {
+    product().panel_program
+}
+
+/// Shows this running program in Finder, so it can be dragged into the list.
+pub fn reveal_program() {
+    #[cfg(feature = "test-hooks")]
+    {
+        eprintln!("test: would show the program in Finder");
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    reveal(Path::new(&NSBundle::mainBundle().bundlePath().to_string()));
+}
+
+/// Starts this same program again once this one has quit: a small waiter (the fixed
+/// `/bin/sh` script below, which gets the process number and the program's path as
+/// arguments) that waits for this process to end, so that two never run at once.
+pub fn relaunch() -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        eprintln!("test: would restart");
+        false
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        use std::process::{Command, Stdio};
+        let bundle = NSBundle::mainBundle().bundlePath().to_string();
+        let script = "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 100 ]; do sleep 0.2; n=$((n+1)); done; exec /usr/bin/open \"$2\"";
+        Command::new("/bin/sh")
+            .args(["-c", script, "sh", &std::process::id().to_string(), &bundle])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+/// The saved list of what is still waiting, inside the product's own data folder.
+pub fn pending_file() -> PathBuf {
+    blankr_ui::mac::data_directory().join(PENDING_FILE)
+}
+
+// The administrator's password, through Finder
+
+/// Asks Finder, with `osascript`, to move items to the Trash. Finder asks macOS for the
+/// password itself (one dialog for the batch). Nothing runs with extra rights here.
+pub struct FinderElevator;
+
+impl Elevator for FinderElevator {
+    fn trash_with_password(&self, paths: &[PathBuf]) -> Result<(), ElevationError> {
+        #[cfg(feature = "test-hooks")]
+        if let Ok(answer) = std::env::var("BLANKR_TEST_ELEVATE") {
+            return test_elevation(&answer, paths);
+        }
+        let arguments = finder_arguments(paths).map_err(ElevationError::Failed)?;
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .args(arguments)
+            // So that names with accents are read as they are written.
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| ElevationError::Failed(e.to_string()))?;
+        if output.status.success() { Ok(()) } else { Err(parse_failure(&String::from_utf8_lossy(&output.stderr))) }
+    }
+}
+
+/// Test builds only: `BLANKR_TEST_ELEVATE=decline|deny|fail|move` stands in for Finder. `move`
+/// moves the items into the folder named by `BLANKR_TEST_TRASH`, as Finder would.
+#[cfg(feature = "test-hooks")]
+fn test_elevation(answer: &str, paths: &[PathBuf]) -> Result<(), ElevationError> {
+    eprintln!("test: would ask for the password for {} item(s)", paths.len());
+    match answer {
+        "decline" => Err(ElevationError::Declined),
+        "deny" => Err(ElevationError::AutomationDenied),
+        "move" => {
+            let trash = PathBuf::from(std::env::var("BLANKR_TEST_TRASH").unwrap_or_default());
+            let _ = fs::create_dir_all(&trash);
+            for path in paths {
+                if let Some(name) = path.file_name() {
+                    let mut target = trash.join(name);
+                    while target.exists() {
+                        target.as_mut_os_string().push("-again");
+                    }
+                    let _ = fs::rename(path, target);
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ElevationError::Failed("Test failure.".to_owned())),
     }
 }

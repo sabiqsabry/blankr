@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use blankr_core::cleaner::{Policy, Remover, removal_arguments, split_command};
+use blankr_core::cleaner::{Policy, RemoveError, Remover, removal_arguments, split_command};
 use blankr_ui::product;
 use blankr_ui::win::wide;
 use blankr_ui::win::windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -276,26 +276,48 @@ impl Drop for ComGuard {
     }
 }
 
+/// The Windows error number inside an `HRESULT` that wraps one (`0x8007xxxx`).
+fn win32_code(hresult: i32) -> Option<i32> {
+    let code = hresult as u32;
+    (code >> 16 == 0x8007).then_some((code & 0xFFFF) as i32)
+}
+
+fn failed(error: blankr_ui::win::windows::core::Error) -> RemoveError {
+    RemoveError::with_errno(win32_code(error.code().0), error.message())
+}
+
+/// Why an item is still there after Windows said it moved it: asks for the item to be
+/// opened with no sharing, which fails with "sharing violation" if something uses it, and
+/// changes nothing. (Folders can't be asked this way.)
+fn why_still_there(path: &Path) -> RemoveError {
+    use std::os::windows::fs::OpenOptionsExt;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && let Err(e) = std::fs::OpenOptions::new().read(true).share_mode(0).open(path)
+    {
+        return RemoveError::with_errno(e.raw_os_error(), e.to_string());
+    }
+    RemoveError::new("Windows could not move it to the Recycle Bin (something may be using it).")
+}
+
 impl Remover for Recycler {
-    fn trash(&self, path: &Path) -> Result<(), String> {
+    fn trash(&self, path: &Path) -> Result<(), RemoveError> {
         let text = wide(&path.to_string_lossy());
         // SAFETY: COM is initialised on this thread by the caller's `ComGuard`; every
         // pointer passed lives for the call.
         unsafe {
-            let operation: IFileOperation =
-                CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.message())?;
+            let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(failed)?;
             operation
                 .SetOperationFlags(
                     FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_RECYCLEONDELETE,
                 )
-                .map_err(|e| e.message())?;
-            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(text.as_ptr()), None).map_err(|e| e.message())?;
-            operation.DeleteItem(&item, None).map_err(|e| e.message())?;
-            operation.PerformOperations().map_err(|e| e.message())?;
+                .map_err(failed)?;
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(text.as_ptr()), None).map_err(failed)?;
+            operation.DeleteItem(&item, None).map_err(failed)?;
+            operation.PerformOperations().map_err(failed)?;
         }
         // Believe the disk, not the call.
         if std::fs::symlink_metadata(path).is_ok() {
-            return Err("Windows could not move it to the Recycle Bin (it may be in use).".to_owned());
+            return Err(why_still_there(path));
         }
         Ok(())
     }

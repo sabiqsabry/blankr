@@ -1454,6 +1454,12 @@ impl App {
     /// Times such as "5 min ago" may be out of date after the panel sat open.
     pub fn became_key(&self) {
         self.refresh_history();
+        // Perhaps back from System Settings, where Full Disk Access was switched on.
+        if self.page.get() == Page::Cleaner
+            && let Some(ui) = self.ui.get()
+        {
+            ui.cleaner.on_focus();
+        }
     }
 
     // Notes

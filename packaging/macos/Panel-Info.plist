@@ -36,6 +36,8 @@
 	<string>blankr. saves your screen and audio recordings to the Desktop.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>blankr. uses the microphone only while you record audio.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>blankr. asks Finder to move items to the Trash when removing them needs your administrator password.</string>
 	<key>NSPasteboardUsageDescription</key>
 	<string>blankr. keeps the clipboard history you switch on, on this Mac only.</string>
 	<key>NSHumanReadableCopyright</key>

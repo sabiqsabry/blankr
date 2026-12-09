@@ -73,6 +73,47 @@ pub fn measure(path: &Path, cancel: &AtomicBool) -> Size {
     size
 }
 
+/// Folders that could not be read because the system keeps them private, and whether
+/// something inside a folder that was read could not be looked into.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Skipped {
+    pub dirs: Vec<PathBuf>,
+    pub inside: bool,
+}
+
+impl Skipped {
+    pub fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && !self.inside
+    }
+
+    pub fn note(&mut self, dir: &Path) {
+        if !self.dirs.iter().any(|d| d == dir) {
+            self.dirs.push(dir.to_path_buf());
+        }
+    }
+
+    /// Forgets the folders that were read this time, then adds what is still skipped.
+    pub fn update(&mut self, rescanned: &[PathBuf], now: Skipped) {
+        self.dirs.retain(|d| !rescanned.contains(d));
+        for dir in &now.dirs {
+            self.note(dir);
+        }
+        self.inside |= now.inside;
+    }
+
+    /// "3 folders were skipped because macOS keeps them private."
+    pub fn text(&self, system: &str) -> Option<String> {
+        if self.dirs.is_empty() {
+            return self
+                .inside
+                .then(|| format!("Some things inside were skipped because {system} keeps them private."));
+        }
+        let n = self.dirs.len();
+        let folders = if n == 1 { "1 folder was".to_owned() } else { format!("{n} folders were") };
+        Some(format!("{folders} skipped because {system} keeps them private."))
+    }
+}
+
 /// One thing that could be removed along with an app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -84,26 +125,51 @@ pub struct Found {
     pub class: Class,
     pub size: u64,
     pub selected: bool,
+    /// Shared by every user: removing it needs the administrator's password.
+    pub locked: bool,
 }
 
 impl Found {
     pub fn app(path: PathBuf, size: u64) -> Found {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Found { path, name, what: "Application", class: Class::App, size, selected: true }
+        Found { path, name, what: "Application", class: Class::App, size, selected: true, locked: false }
     }
+}
+
+/// Adds what a second look found to what is already listed. Items already there keep
+/// their ticks; new ones come with theirs. Safe ones stay first.
+pub fn merge_found(existing: &mut Vec<Found>, more: Vec<Found>) {
+    for item in more {
+        if !existing.iter().any(|f| f.path == item.path) {
+            existing.push(item);
+        }
+    }
+    sort_found(existing);
+}
+
+fn sort_found(found: &mut [Found]) {
+    found.sort_by(|a, b| {
+        let rank = |c: Class| match c {
+            Class::App => 0,
+            Class::Safe => 1,
+            Class::MayHoldData => 2,
+            Class::Background => 3,
+        };
+        rank(a.class).cmp(&rank(b.class)).then(b.size.cmp(&a.size)).then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 /// What the app left in the given folders: each entry that is strictly the app's own,
 /// that the policy allows, and that is not a link out of the place it is in. Entries come
-/// back with "safe" ones first. The flag says some folder could not be read.
+/// back with "safe" ones first, and the folders that could not be read are listed.
 pub fn find_leftovers(
     policy: &Policy,
     places: &[(Location, PathBuf)],
     app: &AppIdentity,
     cancel: &AtomicBool,
-) -> (Vec<Found>, bool) {
+) -> (Vec<Found>, Skipped) {
     let mut found = Vec::new();
-    let mut denied = false;
+    let mut skipped = Skipped::default();
     for (location, dir) in places {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -111,7 +177,9 @@ pub fn find_leftovers(
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
-                denied |= is_denied(&e);
+                if is_denied(&e) {
+                    skipped.note(dir);
+                }
                 continue;
             }
         };
@@ -125,7 +193,7 @@ pub fn find_leftovers(
                 continue;
             }
             let size = measure(&path, cancel);
-            denied |= size.denied;
+            skipped.inside |= size.denied;
             let class = location.class();
             found.push(Found {
                 path,
@@ -134,18 +202,12 @@ pub fn find_leftovers(
                 class,
                 size: size.bytes,
                 selected: class.selected_by_default(),
+                locked: location.locked(),
             });
         }
     }
-    found.sort_by(|a, b| {
-        let rank = |c: Class| match c {
-            Class::App => 0,
-            Class::Safe => 1,
-            Class::MayHoldData => 2,
-        };
-        rank(a.class).cmp(&rank(b.class)).then(b.size.cmp(&a.size)).then_with(|| a.name.cmp(&b.name))
-    });
-    (found, denied)
+    sort_found(&mut found);
+    (found, skipped)
 }
 
 /// The ticked items as removal requests.
@@ -233,8 +295,8 @@ mod tests {
         fake_library(&tree);
         let home = tree.home();
         let policy = Policy::mac(&home, None, &["Mine"]).unwrap();
-        let (found, denied) = find_leftovers(&policy, &mac_places(&home), &app(), &AtomicBool::new(false));
-        assert!(!denied);
+        let (found, skipped) = find_leftovers(&policy, &mac_places(&home), &app(), &AtomicBool::new(false));
+        assert!(skipped.is_empty());
         let names: Vec<(&str, Class)> = found.iter().map(|f| (f.name.as_str(), f.class)).collect();
         let has = |n: &str| names.iter().any(|(name, _)| *name == n);
         for expected in [
@@ -268,6 +330,7 @@ mod tests {
             class,
             size,
             selected,
+            locked: false,
         };
         let mut list = vec![mk("a", 100, Class::Safe, true), mk("b", 50, Class::MayHoldData, false)];
         assert_eq!(selected_bytes(&list), 100);
@@ -286,8 +349,8 @@ mod tests {
         let home = tree.home();
         let policy = Policy::mac(&home, None, &[]).unwrap();
         // Folders that don't exist are simply empty.
-        let (found, denied) = find_leftovers(&policy, &mac_places(&home), &app(), &AtomicBool::new(false));
-        assert!(found.is_empty() && !denied);
+        let (found, skipped) = find_leftovers(&policy, &mac_places(&home), &app(), &AtomicBool::new(false));
+        assert!(found.is_empty() && skipped.is_empty());
     }
 
     #[cfg(unix)]
@@ -303,5 +366,88 @@ mod tests {
         let (found, _) = find_leftovers(&policy, &mac_places(&home), &app(), &AtomicBool::new(false));
         assert_eq!(found.len(), 1);
         assert!(found[0].size < 100, "the target's size must not be counted: {}", found[0].size);
+    }
+
+    #[test]
+    fn skipped_folders_are_listed_once_and_worded() {
+        let mut s = Skipped::default();
+        assert!(s.is_empty() && s.text("macOS").is_none());
+        s.note(Path::new("/a"));
+        s.note(Path::new("/a"));
+        assert_eq!(s.text("macOS").unwrap(), "1 folder was skipped because macOS keeps them private.");
+        s.note(Path::new("/b"));
+        assert_eq!(s.text("macOS").unwrap(), "2 folders were skipped because macOS keeps them private.");
+        let inside = Skipped { dirs: vec![], inside: true };
+        assert!(inside.text("Windows").unwrap().contains("inside were skipped because Windows"));
+        // A second look at /a that works leaves only /b; one that fails again keeps it.
+        s.update(&[PathBuf::from("/a")], Skipped::default());
+        assert_eq!(s.dirs, vec![PathBuf::from("/b")]);
+        s.update(&[PathBuf::from("/b")], Skipped { dirs: vec![PathBuf::from("/b")], inside: false });
+        assert_eq!(s.dirs, vec![PathBuf::from("/b")]);
+    }
+
+    #[test]
+    fn a_second_look_merges_and_keeps_the_ticks() {
+        let mk = |n: &str, size, class: Class, selected| Found {
+            path: PathBuf::from(format!("/x/{n}")),
+            name: n.into(),
+            what: "Caches",
+            class,
+            size,
+            selected,
+            locked: false,
+        };
+        let mut list = vec![
+            mk("app", 9, Class::App, true),
+            mk("a", 100, Class::Safe, false),
+            mk("b", 5, Class::MayHoldData, true),
+        ];
+        // "a" was unticked by the user; the new look finds it again, ticked, and one more.
+        merge_found(
+            &mut list,
+            vec![
+                mk("a", 100, Class::Safe, true),
+                mk("c", 500, Class::Safe, true),
+                mk("d", 1, Class::Background, false),
+            ],
+        );
+        let names: Vec<&str> = list.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["app", "c", "a", "b", "d"]);
+        assert!(!list.iter().find(|f| f.name == "a").unwrap().selected, "the user's choice stays");
+        assert!(list.iter().find(|f| f.name == "b").unwrap().selected);
+        assert_eq!(list.len(), 5, "nothing twice");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folders_are_recorded_and_a_second_look_finds_what_was_hidden() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = Tree::new("skipped-leftovers");
+        let home = tree.home();
+        let policy = Policy::mac(&home, None, &[]).unwrap();
+        tree.home_file("Library/Caches/com.foo.Bar/blob", &[0; 100]);
+        let hidden = tree.home_file("Library/Containers/com.foo.Bar/Data/x", &[0; 100]);
+        let containers = home.join("Library/Containers");
+        std::fs::set_permissions(&containers, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (mut found, skipped) = find_leftovers(&policy, &mac_places(&home), &app(), &cancel);
+        if std::fs::read_dir(&containers).is_ok() {
+            // Running with rights that ignore permissions (as root): nothing to test.
+            std::fs::set_permissions(&containers, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        assert_eq!(skipped.dirs, vec![containers.clone()], "recorded, not silently ignored");
+        assert_eq!(found.len(), 1);
+        found[0].selected = false;
+        // Access arrives. Only the skipped folders are read again.
+        std::fs::set_permissions(&containers, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let again: Vec<_> = mac_places(&home).into_iter().filter(|(_, d)| skipped.dirs.contains(d)).collect();
+        assert_eq!(again.len(), 1);
+        let (more, still) = find_leftovers(&policy, &again, &app(), &cancel);
+        assert!(still.is_empty() && more.len() == 1);
+        merge_found(&mut found, more);
+        assert_eq!(found.len(), 2);
+        assert!(!found[0].selected || !found[1].selected, "the choice made before is kept");
+        assert!(hidden.exists());
     }
 }

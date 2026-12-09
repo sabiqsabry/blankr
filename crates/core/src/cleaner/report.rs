@@ -1,8 +1,11 @@
 //! Words: sizes, confirmation texts and the report after cleaning.
 
+use std::path::PathBuf;
+
+use super::access::{Fix, Os, Reason};
 use super::clutter::Scan;
 use super::places::Class;
-use super::remove::Outcome;
+use super::remove::{Failure, Outcome};
 use super::safety::Action;
 use super::scan::Found;
 
@@ -43,6 +46,13 @@ pub fn confirm_apps(found: &[Found], bin: &str) -> (String, String) {
         text.push_str(&format!("\u{2022} and {} more\n", chosen.len() - 12));
     }
     text.push_str(&format!("\nAbout {} in all. You can put them back from the {bin}.", format_size(total)));
+    let locked = chosen.iter().filter(|f| f.locked).count();
+    if locked > 0 {
+        text.push_str(&format!(
+            "\n\nYour administrator password will be asked once for the {} marked with a lock.",
+            plural(locked, "item", "items")
+        ));
+    }
     if chosen.iter().any(|f| f.class == Class::MayHoldData) {
         text.push_str("\n\nSome of these may hold your own documents, accounts or settings.");
     }
@@ -87,36 +97,183 @@ pub fn confirm_clutter(scan: &Scan, bin: &str) -> (String, String) {
     (title, text.trim().to_owned())
 }
 
-/// The honest report: what was moved or deleted, and what could not be, and why.
-pub fn outcome_lines(outcome: &Outcome, bin: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let (trashed, deleted) = (outcome.count(Action::Trash), outcome.count(Action::Delete));
-    if trashed > 0 {
-        lines.push(format!("{} moved to the {bin}.", format_size(outcome.trashed_bytes())));
+/// One item that is still there, with its reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remaining {
+    pub name: String,
+    pub path: PathBuf,
+    pub reason: Reason,
+    pub text: String,
+}
+
+/// A way to put right what failed, with the one sentence that says why it helps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixNote {
+    pub fix: Fix,
+    pub count: usize,
+    pub why: String,
+}
+
+/// The honest report: what was removed, and what is still there and why. Never reads as
+/// "all done" when anything remains.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub headline: String,
+    /// "name (size)", the first few.
+    pub removed: Vec<String>,
+    pub removed_more: usize,
+    pub remaining: Vec<Remaining>,
+    /// Things worth saying: stopped early, password declined, protected by the system...
+    pub notes: Vec<String>,
+    pub fixes: Vec<FixNote>,
+}
+
+const SHOWN: usize = 8;
+
+/// `requested` is how many items were asked for; `program` is what Full Disk Access must be
+/// switched on for (as System Settings lists it).
+pub fn summarize(outcome: &Outcome, requested: usize, bin: &str, os: Os, program: &str, others: &[Failure]) -> Summary {
+    let unreached = outcome.skipped.len();
+    let total = requested.max(outcome.resolved() + outcome.failed.len() + unreached);
+    let ok = outcome.resolved();
+    let failed = outcome.failed.len();
+    let deleted_only = outcome.count(Action::Trash) == 0 && outcome.count(Action::Delete) > 0;
+    let mixed = outcome.count(Action::Trash) > 0 && outcome.count(Action::Delete) > 0;
+    let items = |n: usize| plural(n, "item", "items");
+    let mut headline = if total == 0 {
+        "There was nothing to remove.".to_owned()
+    } else if ok == total {
+        if deleted_only {
+            format!("Deleted {} from the {bin} for good.", items(ok))
+        } else if mixed {
+            format!("Removed {}.", items(ok))
+        } else {
+            format!("Moved {} to the {bin}.", items(ok))
+        }
+    } else if ok == 0 {
+        "Nothing was removed.".to_owned()
+    } else if deleted_only {
+        format!("Deleted {ok} of {} from the {bin} for good.", items(total))
+    } else if mixed {
+        format!("Removed {ok} of {}.", items(total))
+    } else {
+        format!("Moved {ok} of {} to the {bin}.", items(total))
+    };
+    if failed > 0 {
+        headline.push_str(&format!(" {failed} could not be removed."));
     }
-    if deleted > 0 {
-        lines.push(format!("{} deleted for good from the {bin}.", format_size(outcome.deleted_bytes())));
+    if failed == 0 && !others.is_empty() {
+        // Never an all-clear while something is still waiting.
+        headline
+            .push_str(&format!(" {} still could not be removed.", plural(others.len(), "other item", "other items")));
     }
-    if trashed == 0 && deleted == 0 {
-        lines.push("Nothing was removed.".to_owned());
+    if unreached > 0 {
+        headline.push_str(&format!(" {unreached} {} not reached.", if unreached == 1 { "was" } else { "were" }));
     }
+    let mut summary = Summary { headline, ..Summary::default() };
+    for done in outcome.done.iter().take(SHOWN) {
+        let name = done.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        summary.removed.push(format!("{name} ({})", format_size(done.size)));
+    }
+    summary.removed_more = outcome.done.len().saturating_sub(SHOWN);
+    let still: Vec<Failure> = outcome.failed.iter().chain(others).cloned().collect();
+    summary.remaining = still
+        .iter()
+        .map(|f| Remaining { name: f.name(), path: f.path.clone(), reason: f.reason.clone(), text: f.reason.text(os) })
+        .collect();
     if outcome.cancelled {
-        lines.push("Stopped before everything was done.".to_owned());
+        summary.notes.push("Stopped before everything was done.".to_owned());
     }
-    if !outcome.failed.is_empty() {
-        lines.push(format!("{} could not be removed:", plural(outcome.failed.len(), "item", "items")));
-        for failure in &outcome.failed {
-            let name = failure.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            lines.push(format!("{name}: {}", failure.reason));
+    if outcome.declined {
+        summary.notes.push("You chose not to enter the password, so those were left as they are.".to_owned());
+    }
+    let (notes, fixes) = advice(&still, os, program);
+    summary.notes.extend(notes);
+    summary.fixes = fixes;
+    summary
+}
+
+/// What can be done about the failures, and what cannot. Only classes that are present
+/// appear, each with a one-sentence reason.
+pub fn advice(failures: &[Failure], os: Os, program: &str) -> (Vec<String>, Vec<FixNote>) {
+    let count = |wanted: &dyn Fn(&Reason) -> bool| failures.iter().filter(|f| wanted(&f.reason)).count();
+    let (mut notes, mut fixes) = (Vec::new(), Vec::new());
+    let privacy = count(&|r| *r == Reason::Privacy);
+    if privacy > 0 {
+        fixes.push(FixNote {
+            fix: Fix::FullDiskAccess,
+            count: privacy,
+            why: format!(
+                "macOS keeps {} private, and only an app with Full Disk Access may remove them. This is for {program}.",
+                if privacy == 1 { "1 of these".to_owned() } else { format!("{privacy} of these") }
+            ),
+        });
+    }
+    let admin = count(&|r| *r == Reason::NeedsAdmin);
+    if admin > 0 {
+        match os {
+            Os::Mac => fixes.push(FixNote {
+                fix: Fix::Password,
+                count: admin,
+                why: format!(
+                    "{} to another user or the administrator. Your password is asked once, by macOS, for all of them.",
+                    if admin == 1 { "1 belongs".to_owned() } else { format!("{admin} belong") }
+                ),
+            }),
+            Os::Windows => notes.push(format!(
+                "{} administrator rights. Use the program's own uninstaller, or run as administrator.",
+                if admin == 1 { "1 needs".to_owned() } else { format!("{admin} need") }
+            )),
         }
     }
-    lines
+    let system = count(&|r| *r == Reason::SystemProtected);
+    if system > 0 {
+        notes.push(match os {
+            Os::Mac => format!(
+                "{} protected by macOS (System Integrity Protection or a lock). They can't be removed from here, and nothing tries to get around that.",
+                if system == 1 { "1 is".to_owned() } else { format!("{system} are") }
+            ),
+            Os::Windows => format!("{system} protected by Windows and can't be removed from here."),
+        });
+    }
+    let busy = count(&|r| *r == Reason::InUse);
+    if busy > 0 {
+        notes.push(format!(
+            "{} in use. Quit the app that uses {}, then try again.",
+            if busy == 1 { "1 is".to_owned() } else { format!("{busy} are") },
+            if busy == 1 { "it" } else { "them" }
+        ));
+    }
+    (notes, fixes)
+}
+
+impl Summary {
+    /// The report as plain lines, for screens that draw text only.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![self.headline.clone()];
+        if !self.removed.is_empty() {
+            lines.push("Removed:".to_owned());
+            lines.extend(self.removed.iter().map(|r| format!("\u{2022} {r}")));
+            if self.removed_more > 0 {
+                lines.push(format!("\u{2022} and {} more", self.removed_more));
+            }
+        }
+        if !self.remaining.is_empty() {
+            lines.push("Still here:".to_owned());
+            for r in &self.remaining {
+                lines.push(format!("\u{2022} {} ({}): {}", r.name, r.path.display(), r.text));
+            }
+        }
+        lines.extend(self.notes.iter().cloned());
+        lines.extend(self.fixes.iter().map(|f| f.why.clone()));
+        lines
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cleaner::remove::{Done, Failure};
+    use crate::cleaner::remove::Done;
     use std::path::PathBuf;
 
     #[test]
@@ -135,7 +292,15 @@ mod tests {
     }
 
     fn found(name: &str, size: u64, class: Class, selected: bool) -> Found {
-        Found { path: PathBuf::from(format!("/x/{name}")), name: name.into(), what: "x", class, size, selected }
+        Found {
+            path: PathBuf::from(format!("/x/{name}")),
+            name: name.into(),
+            what: "x",
+            class,
+            size,
+            selected,
+            locked: false,
+        }
     }
 
     #[test]
@@ -192,21 +357,177 @@ mod tests {
         assert!(text.contains("and 8 more"));
     }
 
+    fn done(n: &str, size: u64, action: Action) -> Done {
+        Done { path: PathBuf::from(format!("/x/{n}")), size, action }
+    }
+
+    fn fail(n: &str, reason: Reason) -> Failure {
+        Failure { path: PathBuf::from(format!("/x/{n}")), reason, size: 10, action: Action::Trash }
+    }
+
+    fn say(o: &Outcome, requested: usize) -> Summary {
+        summarize(o, requested, "Trash", Os::Mac, "blankr. panel", &[])
+    }
+
     #[test]
-    fn outcome_text_is_honest() {
-        let done = |n: &str, size, action| Done { path: PathBuf::from(format!("/x/{n}")), size, action };
+    fn all_done_only_when_all_is_done() {
         let mut o = Outcome::default();
-        assert_eq!(outcome_lines(&o, "Trash"), vec!["Nothing was removed."]);
-        o.done.push(done("a", 3_000_000, Action::Trash));
-        o.done.push(done("b", 1_000_000, Action::Trash));
-        o.done.push(done("c", 500_000, Action::Delete));
-        o.failed.push(Failure { path: PathBuf::from("/x/stuck"), reason: "in use".into() });
-        let lines = outcome_lines(&o, "Trash");
-        assert_eq!(lines[0], "4.0 MB moved to the Trash.");
-        assert_eq!(lines[1], "500 KB deleted for good from the Trash.");
-        assert_eq!(lines[2], "1 item could not be removed:");
-        assert_eq!(lines[3], "stuck: in use");
-        o.cancelled = true;
-        assert!(outcome_lines(&o, "Trash").iter().any(|l| l.starts_with("Stopped")));
+        assert_eq!(say(&o, 0).headline, "There was nothing to remove.");
+        for i in 0..15 {
+            o.done.push(done(&format!("i{i}"), 1000, Action::Trash));
+        }
+        assert_eq!(say(&o, 15).headline, "Moved 15 items to the Trash.");
+        // Three more were asked for and did not go.
+        for r in [Reason::Privacy, Reason::NeedsAdmin, Reason::InUse] {
+            o.failed.push(fail("stuck", r));
+        }
+        let s = say(&o, 18);
+        assert_eq!(s.headline, "Moved 15 of 18 items to the Trash. 3 could not be removed.");
+        for r in 0..20 {
+            let mut o = Outcome::default();
+            o.done.push(done("a", 1, Action::Trash));
+            o.failed.extend((0..=r % 4).map(|i| fail(&format!("f{i}"), Reason::Privacy)));
+            let text = say(&o, 1 + (r % 4 + 1)).headline;
+            assert!(text.contains("could not be removed") && !text.starts_with("Moved 1 item to"), "{text}");
+        }
+        let mut o = Outcome::default();
+        o.done.push(done("a", 1, Action::Trash));
+        o.done.push(done("b", 1, Action::Trash));
+        o.failed.push(fail("c", Reason::NeedsAdmin));
+        // The exact sentence the owner asked for.
+        assert_eq!(say(&o, 3).headline, "Moved 2 of 3 items to the Trash. 1 could not be removed.");
+    }
+
+    #[test]
+    fn items_still_waiting_from_before_stop_any_all_clear() {
+        let mut o = Outcome::default();
+        o.done.push(done("a", 1, Action::Trash));
+        let others = [fail("older", Reason::Privacy)];
+        let s = summarize(&o, 1, "Trash", Os::Mac, "p", &others);
+        assert_eq!(s.headline, "Moved 1 item to the Trash. 1 other item still could not be removed.");
+        assert_eq!(s.remaining.len(), 1);
+        assert_eq!(s.fixes.len(), 1, "what is waiting still gets its fix");
+    }
+
+    #[test]
+    fn nothing_removed_and_everything_failed() {
+        let mut o = Outcome::default();
+        o.failed.push(fail("a", Reason::Privacy));
+        assert_eq!(say(&o, 1).headline, "Nothing was removed. 1 could not be removed.");
+        assert!(!say(&o, 1).headline.contains("Moved"));
+    }
+
+    #[test]
+    fn gone_items_count_as_done() {
+        let mut o = Outcome::default();
+        o.done.push(done("a", 1, Action::Trash));
+        o.gone.push("/x/b".into());
+        assert_eq!(say(&o, 2).headline, "Moved 2 items to the Trash.");
+        o.failed.push(fail("c", Reason::InUse));
+        assert_eq!(say(&o, 3).headline, "Moved 2 of 3 items to the Trash. 1 could not be removed.");
+    }
+
+    #[test]
+    fn permanent_deletes_are_worded_as_such() {
+        let mut o = Outcome::default();
+        o.done.push(done("a", 5, Action::Delete));
+        assert_eq!(say(&o, 1).headline, "Deleted 1 item from the Trash for good.");
+        o.done.push(done("b", 5, Action::Trash));
+        assert_eq!(say(&o, 2).headline, "Removed 2 items.");
+        let mut o = Outcome::default();
+        o.done.push(done("a", 5, Action::Delete));
+        o.failed.push(Failure { action: Action::Delete, ..fail("b", Reason::NeedsAdmin) });
+        assert_eq!(say(&o, 2).headline, "Deleted 1 of 2 items from the Trash for good. 1 could not be removed.");
+    }
+
+    #[test]
+    fn items_not_reached_are_not_called_done() {
+        let mut o = Outcome { cancelled: true, ..Outcome::default() };
+        o.done.push(done("a", 5, Action::Trash));
+        o.skipped.push(crate::cleaner::Request { path: "/x/b".into(), size: 1, action: Action::Trash });
+        let s = say(&o, 2);
+        assert_eq!(s.headline, "Moved 1 of 2 items to the Trash. 1 was not reached.");
+        assert!(s.notes.iter().any(|n| n.starts_with("Stopped")));
+    }
+
+    #[test]
+    fn each_remaining_item_has_a_path_and_a_reason() {
+        let mut o = Outcome::default();
+        o.failed.push(fail("a", Reason::Privacy));
+        o.failed.push(fail("b", Reason::SystemProtected));
+        let s = say(&o, 2);
+        assert_eq!(s.remaining.len(), 2);
+        assert_eq!(s.remaining[0].path, PathBuf::from("/x/a"));
+        assert!(s.remaining[0].text.contains("Full Disk Access"));
+        let lines = s.lines().join("\n");
+        assert!(lines.contains("Still here:") && lines.contains("/x/a") && lines.contains("/x/b"));
+        assert!(!lines.contains("Removed:"));
+    }
+
+    #[test]
+    fn fixes_appear_only_for_the_failures_present() {
+        let mut o = Outcome::default();
+        o.failed.push(fail("a", Reason::InUse));
+        o.failed.push(fail("b", Reason::Other("odd".into())));
+        let s = say(&o, 2);
+        assert!(s.fixes.is_empty());
+        assert!(s.notes.iter().any(|n| n.contains("in use")));
+        o.failed.push(fail("c", Reason::Privacy));
+        o.failed.push(fail("d", Reason::Privacy));
+        let s = say(&o, 4);
+        assert_eq!(s.fixes.len(), 1);
+        assert_eq!(s.fixes[0].fix, Fix::FullDiskAccess);
+        assert_eq!(s.fixes[0].count, 2);
+        assert!(s.fixes[0].why.contains("blankr. panel") && s.fixes[0].why.contains("2 of these"));
+        o.failed.push(fail("e", Reason::NeedsAdmin));
+        o.failed.push(fail("f", Reason::SystemProtected));
+        let s = say(&o, 6);
+        assert_eq!(s.fixes.iter().map(|f| f.fix).collect::<Vec<_>>(), [Fix::FullDiskAccess, Fix::Password]);
+        assert!(s.fixes[1].why.contains("once"));
+        let protected = s.notes.iter().find(|n| n.contains("System Integrity Protection")).unwrap();
+        assert!(protected.contains("can't be removed") && protected.contains("nothing tries to get around"));
+    }
+
+    #[test]
+    fn windows_never_offers_a_button_for_administrator_rights() {
+        let mut o = Outcome::default();
+        o.failed.push(fail("a", Reason::NeedsAdmin));
+        o.failed.push(fail("b", Reason::InUse));
+        let s = summarize(&o, 2, "Recycle Bin", Os::Windows, "", &[]);
+        assert!(s.fixes.is_empty());
+        assert!(s.notes.iter().any(|n| n.contains("program's own uninstaller") && n.contains("run as administrator")));
+    }
+
+    #[test]
+    fn declined_prompt_is_said_plainly() {
+        let mut o = Outcome { declined: true, ..Outcome::default() };
+        o.failed.push(fail("a", Reason::NeedsAdmin));
+        let s = say(&o, 1);
+        assert_eq!(s.headline, "Nothing was removed. 1 could not be removed.");
+        assert!(s.notes[0].contains("chose not to enter the password"));
+    }
+
+    #[test]
+    fn long_lists_of_removed_items_are_cut_short() {
+        let mut o = Outcome::default();
+        for i in 0..12 {
+            o.done.push(done(&format!("i{i}"), 2000, Action::Trash));
+        }
+        let s = say(&o, 12);
+        assert_eq!(s.removed.len(), SHOWN);
+        assert_eq!(s.removed_more, 4);
+        assert_eq!(s.removed[0], "i0 (2 KB)");
+        assert!(s.lines().contains(&"\u{2022} and 4 more".to_owned()));
+    }
+
+    #[test]
+    fn locked_items_make_the_confirmation_mention_the_password() {
+        let mut locked = found("com.foo.Bar", 10, Class::Safe, true);
+        locked.locked = true;
+        let (_, text) = confirm_apps(&[found("Foo.app", 10, Class::App, true), locked.clone()], "Trash");
+        assert!(text.contains("administrator password will be asked once for the 1 item marked with a lock"));
+        locked.selected = false;
+        let (_, text) = confirm_apps(&[found("Foo.app", 10, Class::App, true), locked], "Trash");
+        assert!(!text.contains("password"));
     }
 }

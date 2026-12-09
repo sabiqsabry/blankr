@@ -15,11 +15,14 @@ pub enum Class {
     Safe,
     /// May hold documents, accounts or settings. Shown, never ticked for you.
     MayHoldData,
+    /// Background services (launch agents and daemons, privileged helpers) shared by every
+    /// user. Shown, never ticked for you.
+    Background,
 }
 
 impl Class {
     pub fn selected_by_default(self) -> bool {
-        self != Class::MayHoldData
+        !matches!(self, Class::MayHoldData | Class::Background)
     }
 }
 
@@ -42,6 +45,15 @@ pub enum Location {
     Roaming,
     /// Windows `%LOCALAPPDATA%`.
     Local,
+    /// The same kinds of places, shared by every user (`/Library`). Exact matches only,
+    /// and removing from them needs the administrator's password.
+    SysAppSupport,
+    SysCaches,
+    SysLogs,
+    SysPreferences,
+    SysLaunchAgents,
+    SysLaunchDaemons,
+    SysHelperTools,
 }
 
 impl Location {
@@ -51,9 +63,26 @@ impl Location {
             | Location::Logs
             | Location::SavedState
             | Location::HttpStorages
-            | Location::LaunchAgents => Class::Safe,
+            | Location::LaunchAgents
+            | Location::SysCaches
+            | Location::SysLogs => Class::Safe,
+            Location::SysLaunchAgents | Location::SysLaunchDaemons | Location::SysHelperTools => Class::Background,
             _ => Class::MayHoldData,
         }
+    }
+
+    /// Shared by every user: needs the administrator's password to remove.
+    pub fn locked(self) -> bool {
+        matches!(
+            self,
+            Location::SysAppSupport
+                | Location::SysCaches
+                | Location::SysLogs
+                | Location::SysPreferences
+                | Location::SysLaunchAgents
+                | Location::SysLaunchDaemons
+                | Location::SysHelperTools
+        )
     }
 
     /// A short plain name for the list.
@@ -73,6 +102,13 @@ impl Location {
             Location::AppScripts => "Scripts",
             Location::Roaming => "App data (Roaming)",
             Location::Local => "App data (Local)",
+            Location::SysAppSupport => "Application Support (all users)",
+            Location::SysCaches => "Caches (all users)",
+            Location::SysLogs => "Logs (all users)",
+            Location::SysPreferences => "Preferences (all users)",
+            Location::SysLaunchAgents => "Background item (all users)",
+            Location::SysLaunchDaemons => "Background service (all users)",
+            Location::SysHelperTools => "Background helper (all users)",
         }
     }
 
@@ -90,10 +126,20 @@ impl Location {
             Location::Preferences | Location::PreferencesByHost | Location::LaunchAgents => {
                 entry.strip_suffix(".plist").is_some_and(by_id)
             }
+            Location::SysAppSupport | Location::SysCaches | Location::SysLogs => exact(&entry, id) || by_name(),
+            Location::SysPreferences | Location::SysLaunchAgents | Location::SysLaunchDaemons => {
+                entry.strip_suffix(".plist").is_some_and(|e| exact(e, id))
+            }
+            Location::SysHelperTools => exact(&entry, id),
             Location::SavedState => entry.strip_suffix(".savedstate").is_some_and(by_id),
             Location::Cookies => entry.strip_suffix(".binarycookies").is_some_and(by_id),
         }
     }
+}
+
+/// The entry is exactly the bundle identifier (any case): nothing longer, nothing shorter.
+fn exact(entry: &str, id: Option<&str>) -> bool {
+    id.is_some_and(|id| id.len() >= 5 && id.contains('.') && entry.eq_ignore_ascii_case(id))
 }
 
 /// "group.com.foo.bar" and "ABCDE12345.com.foo.bar" are both the group container of
@@ -189,6 +235,22 @@ pub fn mac_places(home: &Path) -> Vec<(Location, PathBuf)> {
     ]
     .into_iter()
     .map(|(location, folder)| (location, lib.join(folder)))
+    .collect()
+}
+
+/// The system-wide folders, shared by every user. Used only with exact matches.
+pub fn mac_system_places() -> Vec<(Location, PathBuf)> {
+    [
+        (Location::SysAppSupport, "Application Support"),
+        (Location::SysCaches, "Caches"),
+        (Location::SysLogs, "Logs"),
+        (Location::SysPreferences, "Preferences"),
+        (Location::SysLaunchAgents, "LaunchAgents"),
+        (Location::SysLaunchDaemons, "LaunchDaemons"),
+        (Location::SysHelperTools, "PrivilegedHelperTools"),
+    ]
+    .into_iter()
+    .map(|(location, folder)| (location, Path::new("/Library").join(folder)))
     .collect()
 }
 
@@ -363,5 +425,61 @@ mod tests {
         let places = mac_places(Path::new("/Users/x"));
         assert_eq!(places.len(), 13);
         assert!(places.iter().all(|(_, p)| p.starts_with("/Users/x/Library")));
+    }
+
+    #[test]
+    fn system_folders_match_exact_identifiers_and_names_only() {
+        let a = app("com.foo.Bar", &["Bar Studio"], &[]);
+        for (location, entry) in [
+            (Location::SysAppSupport, "com.foo.Bar"),
+            (Location::SysAppSupport, "Bar Studio"),
+            (Location::SysCaches, "COM.FOO.BAR"),
+            (Location::SysLogs, "Bar Studio"),
+            (Location::SysPreferences, "com.foo.Bar.plist"),
+            (Location::SysLaunchAgents, "com.foo.Bar.plist"),
+            (Location::SysLaunchDaemons, "com.foo.bar.plist"),
+            (Location::SysHelperTools, "com.foo.Bar"),
+        ] {
+            assert!(location.matches(entry, &a), "{location:?} {entry}");
+        }
+        for (location, entry) in [
+            (Location::SysAppSupport, "com.foo.Bar.helper"),
+            (Location::SysAppSupport, "com.foo.Barn"),
+            (Location::SysAppSupport, "Bar Studio Extras"),
+            (Location::SysCaches, "com.foo.Bar.plist"),
+            (Location::SysPreferences, "com.foo.Bar.helper.plist"),
+            (Location::SysPreferences, "com.foo.Bar"),
+            (Location::SysLaunchDaemons, "com.foo.Bar.helper.plist"),
+            (Location::SysLaunchDaemons, "com.foo.Barn.plist"),
+            (Location::SysHelperTools, "com.foo.Bar.helper"),
+            (Location::SysHelperTools, "com.foo.Bar.plist"),
+        ] {
+            assert!(!location.matches(entry, &a), "{location:?} {entry}");
+        }
+        // A weak or missing identifier matches nothing there.
+        let weak = app("foo", &[], &[]);
+        assert!(!Location::SysHelperTools.matches("foo", &weak));
+        let none = AppIdentity { bundle_id: None, names: vec![], other_ids: vec![] };
+        assert!(!Location::SysLaunchDaemons.matches("com.foo.Bar.plist", &none));
+    }
+
+    #[test]
+    fn system_items_are_locked_and_background_services_are_never_ticked() {
+        let system = mac_system_places();
+        assert_eq!(system.len(), 7);
+        assert!(system.iter().all(|(l, d)| l.locked() && d.starts_with("/Library")));
+        assert!(mac_places(Path::new("/Users/t")).iter().all(|(l, _)| !l.locked()));
+        for (location, _) in &system {
+            let ticked = location.class().selected_by_default();
+            match location {
+                Location::SysLaunchDaemons | Location::SysHelperTools | Location::SysLaunchAgents => {
+                    assert_eq!(location.class(), Class::Background);
+                    assert!(!ticked, "{location:?}");
+                }
+                Location::SysCaches | Location::SysLogs => assert!(ticked),
+                _ => assert!(!ticked, "{location:?} may hold data"),
+            }
+        }
+        assert!(!Class::Background.selected_by_default());
     }
 }

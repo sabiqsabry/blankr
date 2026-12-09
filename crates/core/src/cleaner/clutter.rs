@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use super::places::{bundle_id_of_entry, under};
 use super::remove::Request;
 use super::safety::{Action, Policy};
-use super::scan::{is_denied, measure};
+use super::scan::{Skipped, is_denied, measure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Category {
@@ -105,12 +105,36 @@ pub struct Totals {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Scan {
     pub categories: Vec<CategoryResult>,
-    /// Some folders were skipped because the system keeps them private.
-    pub skipped_private: bool,
+    /// Folders that were skipped because the system keeps them private.
+    pub skipped: Skipped,
     pub cancelled: bool,
 }
 
 impl Scan {
+    /// Whether anything was skipped because the system keeps it private.
+    pub fn skipped_private(&self) -> bool {
+        !self.skipped.is_empty()
+    }
+
+    /// Adds what a look at only the skipped folders found. Items already listed keep their
+    /// ticks and their place; `rescanned` are the folders that were read this time.
+    pub fn merge(&mut self, other: Scan, rescanned: &[PathBuf]) {
+        for result in other.categories {
+            let Some(mine) = self.categories.iter_mut().find(|c| c.category == result.category) else {
+                self.categories.push(result);
+                continue;
+            };
+            for item in result.items {
+                if !mine.items.iter().any(|i| i.path == item.path) {
+                    mine.items.push(item);
+                }
+            }
+            mine.items.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        }
+        self.skipped.update(rescanned, other.skipped);
+        self.cancelled |= other.cancelled;
+    }
+
     /// Everything that was found, ticked or not.
     pub fn found_bytes(&self) -> u64 {
         self.categories.iter().map(CategoryResult::total).sum()
@@ -186,11 +210,13 @@ fn is_orphan(name: &str, ctx: &Context) -> bool {
 }
 
 /// The entries of `dir` that the policy allows for `action`.
-fn candidates(policy: &Policy, dir: &Path, action: Action, denied: &mut bool) -> Vec<(PathBuf, String)> {
+fn candidates(policy: &Policy, dir: &Path, action: Action, skipped: &mut Skipped) -> Vec<(PathBuf, String)> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            *denied |= is_denied(&e);
+            if is_denied(&e) {
+                skipped.note(dir);
+            }
             return Vec::new();
         }
     };
@@ -213,13 +239,13 @@ fn item(
     rule: &Rule,
     ctx: &Context,
     cancel: &AtomicBool,
-    denied: &mut bool,
+    skipped: &mut Skipped,
 ) -> Option<Item> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
     let size = measure(&path, cancel);
-    *denied |= size.denied;
+    skipped.inside |= size.denied;
     if !rule.min_age.is_zero() {
         let age = ctx.now.duration_since(size.newest?).unwrap_or_default();
         if age < rule.min_age {
@@ -248,8 +274,8 @@ fn gather(
 ) -> Vec<Item> {
     let mut items = Vec::new();
     for dir in dirs {
-        for (path, name) in candidates(policy, dir, category.action(), &mut scan.skipped_private) {
-            items.extend(item(path, name, rule, ctx, cancel, &mut scan.skipped_private));
+        for (path, name) in candidates(policy, dir, category.action(), &mut scan.skipped) {
+            items.extend(item(path, name, rule, ctx, cancel, &mut scan.skipped));
         }
     }
     items
@@ -265,6 +291,33 @@ pub fn scan_mac(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Category),
 ) -> Scan {
+    scan_mac_in(policy, home, user_temp, ctx, cancel, progress, None)
+}
+
+/// Looks again at only the given folders (the ones an earlier scan had to skip). Merge
+/// the answer into the earlier one with [`Scan::merge`].
+pub fn scan_mac_only(
+    policy: &Policy,
+    home: &Path,
+    user_temp: Option<&Path>,
+    ctx: &Context,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Category),
+    only: &[PathBuf],
+) -> Scan {
+    scan_mac_in(policy, home, user_temp, ctx, cancel, progress, Some(only))
+}
+
+fn scan_mac_in(
+    policy: &Policy,
+    home: &Path,
+    user_temp: Option<&Path>,
+    ctx: &Context,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Category),
+    only: Option<&[PathBuf]>,
+) -> Scan {
+    let wanted = |dir: &Path| only.is_none_or(|o| o.iter().any(|d| d == dir));
     let lib = home.join("Library");
     let mut scan = Scan::default();
     let rule = |category: Category, min_age: Duration, skip_running: bool| Rule {
@@ -279,27 +332,36 @@ pub fn scan_mac(
     let mut orphans = Vec::new();
     let cache_rule = rule(Category::UserCaches, DAY, true);
     let orphan_rule = rule(Category::Orphans, DAY, false);
-    for (path, name) in candidates(policy, &lib.join("Caches"), Action::Trash, &mut scan.skipped_private) {
+    let caches_dir = lib.join("Caches");
+    let cache_entries = if wanted(&caches_dir) {
+        candidates(policy, &caches_dir, Action::Trash, &mut scan.skipped)
+    } else {
+        Vec::new()
+    };
+    for (path, name) in cache_entries {
         let (target, rule) =
             if is_orphan(&name, ctx) { (&mut orphans, &orphan_rule) } else { (&mut caches, &cache_rule) };
-        target.extend(item(path, name, rule, ctx, cancel, &mut scan.skipped_private));
+        target.extend(item(path, name, rule, ctx, cancel, &mut scan.skipped));
     }
     finish(&mut scan, Category::UserCaches, caches);
 
     progress(Category::TempFiles);
-    let temp: Vec<PathBuf> = user_temp.map(Path::to_path_buf).into_iter().collect();
+    let temp: Vec<PathBuf> = user_temp.map(Path::to_path_buf).into_iter().filter(|d| wanted(d)).collect();
     let items =
         gather(policy, &temp, Category::TempFiles, &rule(Category::TempFiles, 3 * DAY, true), ctx, cancel, &mut scan);
     finish(&mut scan, Category::TempFiles, items);
 
     progress(Category::OldLogs);
-    let logs = [lib.join("Logs")];
+    let logs: Vec<PathBuf> = [lib.join("Logs")].into_iter().filter(|d| wanted(d)).collect();
     let items =
         gather(policy, &logs, Category::OldLogs, &rule(Category::OldLogs, 30 * DAY, false), ctx, cancel, &mut scan);
     finish(&mut scan, Category::OldLogs, items);
 
     progress(Category::CrashReports);
-    let crash = [lib.join("Logs/DiagnosticReports"), lib.join("Logs/CrashReporter")];
+    let crash: Vec<PathBuf> = [lib.join("Logs/DiagnosticReports"), lib.join("Logs/CrashReporter")]
+        .into_iter()
+        .filter(|d| wanted(d))
+        .collect();
     let items = gather(
         policy,
         &crash,
@@ -312,17 +374,17 @@ pub fn scan_mac(
     finish(&mut scan, Category::CrashReports, items);
 
     progress(Category::Trash);
-    let trash = [home.join(".Trash")];
+    let trash: Vec<PathBuf> = [home.join(".Trash")].into_iter().filter(|d| wanted(d)).collect();
     let items =
         gather(policy, &trash, Category::Trash, &rule(Category::Trash, Duration::ZERO, false), ctx, cancel, &mut scan);
     finish(&mut scan, Category::Trash, items);
 
     progress(Category::Orphans);
     let others = [lib.join("Saved Application State"), lib.join("HTTPStorages")];
-    for dir in &others {
-        for (path, name) in candidates(policy, dir, Action::Trash, &mut scan.skipped_private) {
+    for dir in others.iter().filter(|d| wanted(d)) {
+        for (path, name) in candidates(policy, dir, Action::Trash, &mut scan.skipped) {
             if is_orphan(&name, ctx) {
-                orphans.extend(item(path, name, &orphan_rule, ctx, cancel, &mut scan.skipped_private));
+                orphans.extend(item(path, name, &orphan_rule, ctx, cancel, &mut scan.skipped));
             }
         }
     }
@@ -622,5 +684,58 @@ mod tests {
     #[test]
     fn unique_ids_are_lowercase_and_sorted() {
         assert_eq!(unique_ids(["B.c.D".to_owned(), "a.b.c".to_owned(), "b.c.d".to_owned()]), vec!["a.b.c", "b.c.d"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skipped_folders_are_rescanned_alone_and_merged() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = world("rescan");
+        make(&w, "Library/Caches/com.old.Cache/blob", 3);
+        make(&w, "Library/Logs/old.log", 40);
+        let logs = w.tree.home().join("Library/Logs");
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut first = scan(&w, &[], &["com.old.cache"]);
+        if std::fs::read_dir(&logs).is_ok() {
+            std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        assert!(first.skipped_private());
+        assert!(first.skipped.dirs.contains(&logs), "{:?}", first.skipped.dirs);
+        assert!(names(&first, Category::OldLogs).is_empty());
+        // The user unticks the cache, then access arrives.
+        first.categories[0].items[0].selected = false;
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = Context { now: SystemTime::now(), running: &[], installed_ids: &[] };
+        let only = first.skipped.dirs.clone();
+        let mut looked = Vec::new();
+        let second = scan_mac_only(
+            &w.policy,
+            &w.tree.home(),
+            Some(&w.tree.temp()),
+            &ctx,
+            &AtomicBool::new(false),
+            &mut |c| looked.push(c),
+            &only,
+        );
+        // Only the skipped folder was read: the caches were not looked at again.
+        assert!(names(&second, Category::UserCaches).is_empty());
+        assert_eq!(names(&second, Category::OldLogs), vec!["old.log"]);
+        first.merge(second, &only);
+        assert_eq!(names(&first, Category::OldLogs), vec!["old.log"]);
+        assert_eq!(names(&first, Category::UserCaches), vec!["com.old.Cache"], "no duplicates, nothing lost");
+        assert!(!first.categories[0].items[0].selected, "selection kept");
+        assert!(!first.skipped_private(), "nothing skipped any more");
+    }
+
+    #[test]
+    fn a_merge_keeps_what_is_still_skipped() {
+        let mut a = Scan::default();
+        a.skipped.note(Path::new("/a"));
+        a.skipped.note(Path::new("/b"));
+        let mut b = Scan::default();
+        b.skipped.note(Path::new("/b"));
+        a.merge(b, &[PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(a.skipped.dirs, vec![PathBuf::from("/b")]);
     }
 }

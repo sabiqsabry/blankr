@@ -9,6 +9,8 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use super::access::{Os, Reason, classify, facts_for, is_locked, is_sip_path, protection_flags};
+
 /// What is done to an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -62,6 +64,10 @@ pub enum Refusal {
     SymlinkedParent,
     /// It is no longer there.
     Gone,
+    /// System Integrity Protection or a lock flag guards it. Never touched, never bypassed.
+    SystemProtected,
+    /// A link itself is never removed with the administrator's rights.
+    IsLink,
 }
 
 impl Refusal {
@@ -73,11 +79,13 @@ impl Refusal {
             Refusal::ProtectedName => "It belongs to the system or to another account, so it is kept.",
             Refusal::OwnData => "It holds this program's own notes and settings, so it is kept.",
             Refusal::WrongKind => "It is not the kind of item that may be removed from there.",
-            Refusal::NotYours => {
-                "The system needs your permission to remove this one. Remove it yourself in Finder or File Explorer."
-            }
+            Refusal::NotYours => "It belongs to another user or the administrator, so removing it needs a password.",
             Refusal::SymlinkedParent => "A link stands in place of its folder, so it is left alone.",
             Refusal::Gone => "It was already gone.",
+            Refusal::SystemProtected => {
+                "macOS protects it (System Integrity Protection or a lock). It can't be removed from here."
+            }
+            Refusal::IsLink => "It is a link, so it is left for you to remove in Finder.",
         }
     }
 }
@@ -108,6 +116,7 @@ const PROTECTED: &[&str] = &[
     "calendars",
     "safari",
     "knowledge",
+    "apple",
     "dock",
     "syncservices",
     "callhistorydb",
@@ -154,12 +163,49 @@ pub struct Policy {
     own: Vec<String>,
     /// Only items owned by this user may go. `None` where the system has no such idea.
     uid: Option<u32>,
+    /// The home folder (or the Windows application-data folder), for classifying failures.
+    home: PathBuf,
+    os: Os,
+    /// Folders shared by every user (`/Library/...`): what is in them needs a password.
+    system: Vec<PathBuf>,
 }
 
 impl Policy {
     pub fn new(roots: Vec<Root>, own: &[&str], uid: Option<u32>) -> Policy {
         let own = own.iter().map(|n| n.trim_end_matches('.').to_lowercase()).filter(|n| !n.is_empty()).collect();
-        Policy { roots, own, uid }
+        Policy { roots, own, uid, home: PathBuf::new(), os: Os::current(), system: Vec::new() }
+    }
+
+    /// [`mac`](Self::mac), and also the system-wide folders under `/Library`, for exact
+    /// matches only (the caller's matching decides). What is found there needs the
+    /// administrator's password.
+    pub fn mac_with_system(home: &Path, user_temp: Option<&Path>, own: &[&str]) -> Option<Policy> {
+        let mut policy = Policy::mac(home, user_temp, own)?;
+        for (dir, shape) in SYSTEM_ROOTS {
+            policy.roots.push(Root::new(format!("/Library/{dir}"), *shape));
+            policy.system.push(PathBuf::from(format!("/Library/{dir}")));
+        }
+        Some(policy)
+    }
+
+    /// Whether the path is directly inside a system-wide folder.
+    pub fn is_system_wide(&self, path: &Path) -> bool {
+        path.parent().is_some_and(|parent| self.system.iter().any(|s| same(s, parent)))
+    }
+
+    /// What system this policy is for, and its home folder.
+    pub fn os(&self) -> Os {
+        self.os
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Reads the disk to say why a removal that was allowed still failed.
+    pub fn diagnose(&self, path: &Path, errno: Option<i32>, message: &str) -> Reason {
+        let facts = facts_for(path, errno, message, self.uid);
+        classify(self.os, path, &self.home, &facts)
     }
 
     /// The macOS rules for this home folder. `own` lists the names of this program's own
@@ -194,7 +240,10 @@ impl Policy {
         if let Some(temp) = user_temp.filter(|t| sane(t)) {
             roots.push(Root::new(temp, Shape::Items));
         }
-        Some(Policy::new(roots, own, current_uid()))
+        let mut policy = Policy::new(roots, own, current_uid());
+        policy.home = home.to_path_buf();
+        policy.os = Os::Mac;
+        Some(policy)
     }
 
     /// The Windows rules. `local` is `%LOCALAPPDATA%`; `roaming` is `%APPDATA%`.
@@ -213,7 +262,10 @@ impl Policy {
         if let Some(temp) = temp.filter(|t| sane(t)) {
             roots.push(items(temp.to_path_buf()));
         }
-        Some(Policy::new(roots, own, None))
+        let mut policy = Policy::new(roots, own, None);
+        policy.home = local.to_path_buf();
+        policy.os = Os::Windows;
+        Some(policy)
     }
 
     pub fn roots(&self) -> &[Root] {
@@ -293,7 +345,44 @@ impl Policy {
         }
         Ok(())
     }
+
+    /// The gate for removal with the administrator's rights, run immediately before asking
+    /// for the password. Stricter than [`authorize`](Self::authorize): the item must be a real
+    /// file or folder (never a link) directly inside one of the allowed folders, whoever owns
+    /// it, and System Integrity Protection or a lock flag must not guard it. Only moving to
+    /// the Trash is ever done this way.
+    pub fn authorize_elevated(&self, path: &Path) -> Result<(), Refusal> {
+        self.check(path, Action::Trash)?;
+        if is_sip_path(path) {
+            return Err(Refusal::SystemProtected);
+        }
+        let parent = path.parent().ok_or(Refusal::ProtectedLocation)?;
+        match fs::symlink_metadata(parent) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(Refusal::SymlinkedParent),
+            Ok(_) => {}
+            Err(_) => return Err(Refusal::Gone),
+        }
+        let meta = fs::symlink_metadata(path).map_err(|_| Refusal::Gone)?;
+        if meta.file_type().is_symlink() {
+            return Err(Refusal::IsLink);
+        }
+        if is_locked(protection_flags(path)) {
+            return Err(Refusal::SystemProtected);
+        }
+        Ok(())
+    }
 }
+
+/// The system-wide folders, under `/Library`, that leftovers are looked for in.
+const SYSTEM_ROOTS: &[(&str, Shape)] = &[
+    ("Application Support", Shape::Items),
+    ("Caches", Shape::Items),
+    ("Logs", Shape::Items),
+    ("Preferences", Shape::Plists),
+    ("LaunchAgents", Shape::Plists),
+    ("LaunchDaemons", Shape::Plists),
+    ("PrivilegedHelperTools", Shape::Items),
+];
 
 /// A folder deep enough to be a real home or application-data folder.
 fn sane(path: &Path) -> bool {
@@ -583,5 +672,116 @@ mod tests {
         symlink(&real, home.join("Library/Logs")).unwrap();
         tree.file("elsewhere/Logs/thing.log", b"x");
         assert_eq!(p.authorize(&home.join("Library/Logs/thing.log"), Action::Trash), Err(Refusal::SymlinkedParent));
+    }
+
+    fn system_policy(home: &Path) -> Policy {
+        Policy::mac_with_system(home, None, &["Mine", "com.mine"]).unwrap()
+    }
+
+    #[test]
+    fn system_folders_are_roots_only_with_the_system_policy() {
+        let plain = policy(&home());
+        let p = system_policy(&home());
+        for path in [
+            "/Library/Application Support/Foo",
+            "/Library/Caches/com.foo.Bar",
+            "/Library/Logs/Foo",
+            "/Library/Preferences/com.foo.Bar.plist",
+            "/Library/LaunchAgents/com.foo.Bar.plist",
+            "/Library/LaunchDaemons/com.foo.Bar.helper.plist",
+            "/Library/PrivilegedHelperTools/com.foo.Bar.helper",
+        ] {
+            assert!(!ok(&plain, path), "{path} is not allowed without the system policy");
+            assert!(ok(&p, path), "{path}");
+            assert!(p.is_system_wide(Path::new(path)));
+        }
+        assert!(!p.is_system_wide(Path::new("/Users/test/Library/Caches/foo")));
+    }
+
+    #[test]
+    fn the_system_policy_keeps_everything_else_out() {
+        let p = system_policy(&home());
+        for path in [
+            "/Library",
+            "/Library/Application Support",
+            "/Library/LaunchDaemons",
+            "/Library/PrivilegedHelperTools",
+            "/Library/Apple/foo",
+            "/Library/Apple",
+            "/Library/Extensions/Foo.kext",
+            "/Library/Frameworks/Foo.framework",
+            "/Library/Keychains/System.keychain",
+            "/Library/Application Support/Foo/deeper",
+            "/Library/Caches/com.apple.Safari",
+            "/Library/LaunchDaemons/com.apple.foo.plist",
+            "/Library/LaunchDaemons/notaplist",
+            "/Library/Preferences/SystemConfiguration",
+            "/Library/Application Support/Mine",
+            "/Library/Caches/com.mine.app",
+            "/Library/Caches/.hidden",
+            "/Library/Caches/../Extensions/x",
+            "/Library/Application Support/Apple",
+            "/System/Library/Caches/x",
+            "/usr/local/Caches/x",
+        ] {
+            assert!(!ok(&p, path), "{path} must be refused");
+        }
+    }
+
+    #[test]
+    fn the_last_gate_before_elevation_checks_the_disk() {
+        let tree = Tree::new("elevated-gate");
+        let home = tree.home();
+        let p = Policy::mac(&home, None, &["Mine"]).unwrap();
+        let cache = tree.home_file("Library/Caches/com.foo.Bar/data", b"x");
+        let cache = cache.parent().unwrap().to_path_buf();
+        assert_eq!(p.authorize_elevated(&cache), Ok(()));
+        assert_eq!(p.authorize_elevated(&home.join("Library/Caches/com.gone.App")), Err(Refusal::Gone));
+        // The text rules apply as before.
+        assert!(p.authorize_elevated(&home.join("Documents")).is_err());
+        assert!(p.authorize_elevated(&home.join("Library/Caches/com.apple.Safari")).is_err());
+        assert_eq!(
+            p.authorize_elevated(&cache.join("data")),
+            Err(Refusal::OutsideAllowList),
+            "only direct children, never what is inside"
+        );
+        assert!(p.authorize_elevated(Path::new("/System/Library/CoreServices")).is_err());
+        assert_eq!(p.authorize_elevated(Path::new("/usr/bin/true")), Err(Refusal::OutsideAllowList));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevation_refuses_links_and_swapped_folders() {
+        use std::os::unix::fs::symlink;
+        let tree = Tree::new("elevated-links");
+        let home = tree.home();
+        let p = Policy::mac(&home, None, &[]).unwrap();
+        let outside = tree.dir("outside/precious");
+        tree.dir("home/Library/Caches");
+        let link = home.join("Library/Caches/com.foo.Link");
+        symlink(&outside, &link).unwrap();
+        assert_eq!(p.authorize_elevated(&link), Err(Refusal::IsLink));
+        // The folder that should hold it is a link.
+        tree.file("elsewhere/Logs/thing.log", b"x");
+        std::fs::remove_dir_all(home.join("Library/Logs")).ok();
+        symlink(tree.root().join("elsewhere/Logs"), home.join("Library/Logs")).unwrap();
+        assert_eq!(p.authorize_elevated(&home.join("Library/Logs/thing.log")), Err(Refusal::SymlinkedParent));
+    }
+
+    #[test]
+    fn failures_are_classified_from_the_disk() {
+        let tree = Tree::new("diagnose");
+        let p = Policy::mac(&tree.home(), None, &[]).unwrap();
+        let file = tree.home_file("Library/Containers/com.foo.Bar/x", b"x");
+        let container = file.parent().unwrap().to_path_buf();
+        assert_eq!(p.diagnose(&container, Some(1), "Operation not permitted"), Reason::Privacy);
+        assert_eq!(p.diagnose(&container, Some(2), "No such file"), Reason::Gone);
+        assert_eq!(p.diagnose(&container, Some(16), "busy"), Reason::InUse);
+        let cache = tree.home_file("Library/Caches/com.foo.Bar/x", b"x").parent().unwrap().to_path_buf();
+        assert_eq!(p.diagnose(&cache, Some(13), "Permission denied"), Reason::NeedsAdmin);
+        assert!(matches!(p.diagnose(&cache, None, "mystery"), Reason::Other(m) if m == "mystery"));
+        // Somebody else's, whatever the number says.
+        let theirs = Policy::new(p.roots().to_vec(), &[], current_uid().map(|u| u.wrapping_add(1)));
+        assert_eq!(theirs.diagnose(&cache, None, "mystery"), Reason::NeedsAdmin);
     }
 }
