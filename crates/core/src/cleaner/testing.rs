@@ -1,5 +1,8 @@
 //! Fake `Library`-shaped trees for tests, kept inside the project's `target` folder.
 
+// Some helpers are used only by tests that run on Unix.
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
