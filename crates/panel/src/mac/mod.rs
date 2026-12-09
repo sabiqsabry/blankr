@@ -1,7 +1,9 @@
 //! The macOS menu bar helper: application lifecycle and the events that reach it.
 
 mod app;
+mod apps;
 mod area;
+mod cleaner;
 mod dismiss;
 mod history;
 mod hotkeys;
@@ -26,10 +28,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSEventMask, NSWindow,
-    NSWindowDelegate, NSWorkspace, NSWorkspaceScreensDidSleepNotification,
-    NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillPowerOffNotification,
-    NSWorkspaceWillSleepNotification,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSEventMask,
+    NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification, NSRunningApplication, NSWindow,
+    NSWindowDelegate, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceWillPowerOffNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol,
@@ -163,6 +166,26 @@ define_class!(
             with(App::stop_screen_capture);
         }
 
+        // Another program came to the front: the panel closes, unless it is this program.
+        #[unsafe(method(blankrProgramActivated:))]
+        fn program_activated(&self, _notification: &NSNotification) {
+            let own = NSRunningApplication::currentApplication().processIdentifier();
+            let front = NSWorkspace::sharedWorkspace().frontmostApplication();
+            let own_program = front.is_some_and(|app| app.processIdentifier() == own);
+            with(|app| app.program_activated(own_program));
+        }
+
+        // A menu of this program's opened or closed (the panel waits for it).
+        #[unsafe(method(blankrMenuBegan:))]
+        fn menu_began(&self, _notification: &NSNotification) {
+            with(|app| app.menu_tracking(true));
+        }
+
+        #[unsafe(method(blankrMenuEnded:))]
+        fn menu_ended(&self, _notification: &NSNotification) {
+            with(|app| app.menu_tracking(false));
+        }
+
         #[unsafe(method(applicationDidChangeScreenParameters:))]
         fn screens_changed(&self, _notification: &NSNotification) {
             tools::cleaning::screens_changed();
@@ -182,6 +205,26 @@ fn observe_system(delegate: &Delegate) {
         ] {
             center.addObserver_selector_name_object(delegate, sel!(blankrSystemWillStop:), Some(name), None);
         }
+        // Switching programs closes the panel, wherever the switch comes from.
+        center.addObserver_selector_name_object(
+            delegate,
+            sel!(blankrProgramActivated:),
+            Some(NSWorkspaceDidActivateApplicationNotification),
+            None,
+        );
+        let menus = objc2_foundation::NSNotificationCenter::defaultCenter();
+        menus.addObserver_selector_name_object(
+            delegate,
+            sel!(blankrMenuBegan:),
+            Some(NSMenuDidBeginTrackingNotification),
+            None,
+        );
+        menus.addObserver_selector_name_object(
+            delegate,
+            sel!(blankrMenuEnded:),
+            Some(NSMenuDidEndTrackingNotification),
+            None,
+        );
         let asleep = NSWorkspaceScreensDidSleepNotification;
         center.addObserver_selector_name_object(delegate, sel!(blankrScreenAway:), Some(asleep), None);
         let system_wide = NSDistributedNotificationCenter::defaultCenter();

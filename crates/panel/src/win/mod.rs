@@ -1,7 +1,9 @@
 //! The Windows tray panel: starting up and keeping to one copy.
 
 mod app;
+mod apps;
 mod area;
+mod cleaner;
 mod clipboard;
 mod dismiss;
 mod history;

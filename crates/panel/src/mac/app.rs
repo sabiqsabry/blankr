@@ -13,8 +13,8 @@ use blankr_recorder::{Area, Display, Event, format_elapsed};
 use blankr_store::privacy::{self, TextRules};
 use blankr_store::{Clipboard, Hotkey, Notes, Settings, Tab, now};
 use blankr_ui::mac::{
-    Prefs, after, bundle_id, colored_symbol, data_directory, mtm, ns, observe, post, rect, symbol, timer,
-    use_appearance, user_directory,
+    Prefs, after, bundle_id, colored_symbol, data_directory, mark_image, mtm, ns, observe, observe_system, post, rect,
+    timer, use_appearance, user_directory,
 };
 use blankr_ui::{keys, messages, product, save_look, saved_look};
 use dispatch2::DispatchQueue;
@@ -22,15 +22,17 @@ use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{Message, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAlert, NSApplication, NSBundleImageExtension, NSCellImagePosition, NSColor,
-    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSFontWeightMedium,
-    NSFontWeightRegular, NSImage, NSMenu, NSMenuItem, NSRunningApplication, NSScreen, NSSquareStatusItemLength,
-    NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSView, NSWindow,
+    NSAccessibility, NSAlert, NSApplication, NSCellImagePosition, NSColor, NSControlStateValueOn, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSFont, NSFontWeightMedium, NSImage, NSMenu, NSMenuItem, NSRunningApplication,
+    NSScreen, NSSquareStatusItemLength, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength,
+    NSView, NSWindow,
 };
-use objc2_foundation::{NSBundle, NSNumber, NSPoint, NSProcessInfo, NSSearchPathDirectory, NSSize, NSString, NSTimer};
+use objc2_foundation::{NSNumber, NSPoint, NSProcessInfo, NSSearchPathDirectory, NSString, NSTimer};
 
 use super::Delegate;
+use super::apps::AppsView;
 use super::area::Picker;
+use super::cleaner::CleanerView;
 use super::dismiss;
 use super::history::HistoryView;
 use super::hotkeys::Hotkeys;
@@ -43,9 +45,11 @@ use super::settings::SettingsView;
 use super::system;
 use super::tools;
 use super::window::{PAGES, PanelWindow, menu_bar_edit_commands};
+use crate::dismissal::{self, Closed, Event as Outside, Guard, Toggle};
 
 const POLL_SECONDS: f64 = 0.5;
-const MENU_BAR_ICON: f64 = 20.0;
+/// The side of the menu bar mark's square, in points.
+const MENU_BAR_ICON: f64 = 18.0;
 const HOUSEKEEPING_SECONDS: f64 = 3600.0;
 const SHOW_CLIPBOARD_HOTKEY: u32 = 1;
 const SHOW_NOTES_HOTKEY: u32 = 2;
@@ -62,8 +66,10 @@ const METER_TICK: f64 = 0.05;
 pub enum Page {
     Notes,
     Clipboard,
-    System,
     Recorder,
+    System,
+    Apps,
+    Cleaner,
     Other,
     Settings,
 }
@@ -73,8 +79,10 @@ impl Page {
         match tab {
             Tab::Notes => Page::Notes,
             Tab::Clipboard => Page::Clipboard,
-            Tab::System => Page::System,
             Tab::Recorder => Page::Recorder,
+            Tab::System => Page::System,
+            Tab::Apps => Page::Apps,
+            Tab::Cleaner => Page::Cleaner,
             Tab::Other => Page::Other,
         }
     }
@@ -84,8 +92,10 @@ impl Page {
         match self {
             Page::Notes => Some(Tab::Notes),
             Page::Clipboard => Some(Tab::Clipboard),
-            Page::System => Some(Tab::System),
             Page::Recorder => Some(Tab::Recorder),
+            Page::System => Some(Tab::System),
+            Page::Apps => Some(Tab::Apps),
+            Page::Cleaner => Some(Tab::Cleaner),
             Page::Other => Some(Tab::Other),
             Page::Settings => None,
         }
@@ -116,6 +126,8 @@ pub struct Ui {
     pub history: HistoryView,
     pub system: SystemView,
     pub recorder: RecorderView,
+    pub apps: AppsView,
+    pub cleaner: CleanerView,
     pub other: OtherView,
     pub settings: SettingsView,
 }
@@ -142,6 +154,8 @@ pub struct App {
     ignore_next: Cell<bool>,
     /// A file chooser is open, so the panel's keyboard commands are off.
     modal: Cell<bool>,
+    /// When the panel may close by itself: see `dismissal`.
+    guard: Cell<Guard>,
     tools: Vec<Box<dyn Tool>>,
     /// Why a utility could not be switched on, until it is tried again.
     tool_notes: RefCell<Vec<(Id, Note)>>,
@@ -170,15 +184,10 @@ fn another_instance() -> bool {
     NSRunningApplication::runningApplicationsWithBundleIdentifier(&id).count() > 1
 }
 
-/// The application's own icon. Its artwork has a margin, so the picture is drawn a
-/// little larger than the other menu bar symbols to look the same size.
-fn menu_bar_icon() -> Option<Retained<NSImage>> {
-    let icon = NSBundle::mainBundle().imageForResource(&ns("AppIcon"));
-    // Unbundled development builds have no icon of their own.
-    // SAFETY: AppKit's weight constant.
-    let icon = icon.or_else(|| symbol("list.clipboard", 15.0, unsafe { NSFontWeightRegular }))?;
-    icon.setSize(NSSize::new(MENU_BAR_ICON, MENU_BAR_ICON));
-    Some(icon)
+/// The product's mark as a template image: macOS tints it for the menu bar behind it (light,
+/// dark, or coloured by the wallpaper) and when it is highlighted, so it stays visible.
+fn menu_bar_icon() -> Retained<NSImage> {
+    mark_image(product().mark, MENU_BAR_ICON)
 }
 
 /// blankr.'s panel is only part of the app; Buddy's is all of it.
@@ -263,6 +272,7 @@ impl App {
             recording: Cell::new(None),
             ignore_next: Cell::new(false),
             modal: Cell::new(false),
+            guard: Cell::new(Guard::new()),
             tools: tools::all(),
             tool_notes: RefCell::new(Vec::new()),
             capture: RefCell::default(),
@@ -286,10 +296,21 @@ impl App {
             });
         });
         self.install_status_item();
+        // The system's light or dark choice, and the accent colour, can change at any time.
+        for name in ["AppleInterfaceThemeChangedNotification", "AppleColorPreferencesChangedNotification"] {
+            observe_system(name, || {
+                // The system finishes switching first.
+                after(0.15, || {
+                    super::with(App::appearance_changed);
+                });
+            });
+        }
         menu_bar_edit_commands();
         self.register_hotkeys();
         self.update_polling();
         self.housekeeping();
+        // "Quit Apps on Close" carries on after a restart, if it was on.
+        super::apps::start_background(self);
         // Anything an earlier run was still recording when it died.
         blankr_recorder::recover_later(&capture_folders(), |event| {
             DispatchQueue::main().exec_async(move || {
@@ -485,12 +506,30 @@ impl App {
         use_appearance(look.appearance);
         if let Some(ui) = self.ui.get() {
             ui.window.set_transparency(look.transparency);
+            ui.apps.refresh_appearance();
+            ui.cleaner.refresh_appearance();
         }
+    }
+
+    /// The system's appearance or accent colour changed: repaints everything drawn.
+    /// Dynamic colours resolve again by themselves when a view draws; this makes sure
+    /// every view does, and redoes what is cached.
+    fn appearance_changed(&self) {
+        if let Some(ui) = self.ui.get() {
+            ui.window.refresh_glass();
+            ui.apps.refresh_appearance();
+            ui.cleaner.refresh_appearance();
+            ui.window.redraw();
+        }
+        self.update_status_icon();
+        self.refresh_settings();
     }
 
     pub fn refresh_glass(&self) {
         if let Some(ui) = self.ui.get() {
             ui.window.refresh_glass();
+            ui.apps.refresh_appearance();
+            ui.cleaner.refresh_appearance();
         }
         // The settings page says when macOS is keeping windows solid.
         self.refresh_settings();
@@ -518,10 +557,43 @@ impl App {
         }
     }
 
+    /// Runs `change` on the dismissal rules.
+    fn guarded<R>(&self, change: impl FnOnce(&mut Guard) -> R) -> R {
+        let mut guard = self.guard.get();
+        let result = change(&mut guard);
+        self.guard.set(guard);
+        result
+    }
+
+    /// A file chooser, alert or menu of the panel's is open (or has closed): the panel
+    /// does not close because the active program or window changes meanwhile.
     pub fn set_modal(&self, modal: bool) {
         self.modal.set(modal);
+        self.menu_tracking(modal);
         if !modal && let Some(ui) = self.ui.get() {
             ui.window.take_keyboard();
+        }
+    }
+
+    /// A menu (a context menu, or the icon's) opened or closed. Only closing the panel
+    /// by itself waits; keyboard commands are not affected.
+    pub fn menu_tracking(&self, open: bool) {
+        self.guarded(|g| if open { g.modal_began() } else { g.modal_ended(dismissal::now()) });
+    }
+
+    /// Another program came to the front (Cmd-Tab, a Space switch, a click on a window).
+    pub fn program_activated(&self, own_program: bool) {
+        self.leave_if(Outside::Activated { own_program });
+    }
+
+    /// Closes the open panel if `event` calls for it. Only hides: whatever is running
+    /// (recording, clipboard watching, utilities) carries on.
+    fn leave_if(&self, event: Outside) {
+        if !self.ui.get().is_some_and(|ui| ui.window.visible()) {
+            return;
+        }
+        if self.guard.get().should_dismiss(event, dismissal::now()) {
+            self.close(Closed::Left);
         }
     }
 
@@ -1002,8 +1074,9 @@ impl App {
 
     pub fn hotkey(&self, id: u32) {
         let page = if id == SHOW_CLIPBOARD_HOTKEY { Page::Clipboard } else { Page::Notes };
-        // A panel that is open but not being typed in is brought into use, not closed.
-        if self.ui.get().is_some_and(|ui| ui.window.visible() && ui.window.has_keyboard()) && self.page.get() == page {
+        // The same shortcut closes the panel; another tab's shortcut switches to it.
+        let open = self.ui.get().is_some_and(|ui| ui.window.visible());
+        if open && self.page.get() == page {
             self.hide();
         } else {
             self.show(page);
@@ -1090,7 +1163,7 @@ impl App {
         button.setTitle(&ns(""));
         button.setImagePosition(NSCellImagePosition::ImageOnly);
         button.setContentTintColor(None);
-        button.setImage(menu_bar_icon().as_deref());
+        button.setImage(Some(&menu_bar_icon()));
         button.setAppearsDisabled(paused);
         let name = product().name;
         let help = match (self.tool_on(Id::KeepAwake), paused) {
@@ -1150,9 +1223,16 @@ impl App {
             self.show_status_menu();
             return;
         }
-        if self.ui.get().is_some_and(|ui| ui.window.visible()) {
-            self.hide();
-        } else if self.capture.borrow().busy() {
+        let open = self.ui.get().is_some_and(|ui| ui.window.visible());
+        match self.guard.get().toggle(open, true, dismissal::now()) {
+            Toggle::Hide => self.hide(),
+            Toggle::Ignore => {}
+            Toggle::Show => self.open_from_icon(),
+        }
+    }
+
+    fn open_from_icon(&self) {
+        if self.capture.borrow().busy() {
             self.show(Page::Recorder);
         } else {
             self.show(self.page.get());
@@ -1213,12 +1293,21 @@ impl App {
         self.ui.get_or_init(|| {
             let (notes, history) = (NotesView::new(), HistoryView::new());
             let (system, recorder) = (SystemView::new(), RecorderView::new());
+            let (apps, cleaner) = (AppsView::new(), CleanerView::new());
             let (other, settings) = (OtherView::new(), SettingsView::new());
-            let pages: [&NSView; PAGES] =
-                [&notes.view, &history.view, &system.view, &recorder.view, &other.view, &settings.view];
+            let pages: [&NSView; PAGES] = [
+                &notes.view,
+                &history.view,
+                &recorder.view,
+                &system.view,
+                &apps.view,
+                &cleaner.view,
+                &other.view,
+                &settings.view,
+            ];
             let window = PanelWindow::new(&self.delegate, pages);
             window.set_transparency(self.look.get().transparency);
-            Ui { window, notes, history, system, recorder, other, settings }
+            Ui { window, notes, history, system, recorder, apps, cleaner, other, settings }
         })
     }
 
@@ -1231,8 +1320,10 @@ impl App {
         let page = match tab {
             "notes" => Page::Notes,
             "clipboard" => Page::Clipboard,
-            "system" => Page::System,
             "recorder" => Page::Recorder,
+            "system" => Page::System,
+            "apps" => Page::Apps,
+            "cleaner" => Page::Cleaner,
             "other" => Page::Other,
             "settings" => Page::Settings,
             _ => self.page.get(),
@@ -1248,6 +1339,7 @@ impl App {
         if !was_visible {
             ui.window.place_below(anchor);
         }
+        self.guarded(|g| g.shown(dismissal::now()));
         ui.window.show();
         self.watcher.start(|at| {
             super::with(|app| app.clicked_elsewhere(at));
@@ -1256,11 +1348,11 @@ impl App {
         self.update_meter();
     }
 
-    /// A click in another program. Only one on another menu bar item closes the panel.
+    /// A click in another program or on the desktop (clicks on the panel itself are not
+    /// reported here), which closes the panel. The panel's own icon toggles it instead.
     fn clicked_elsewhere(&self, at: NSPoint) {
-        if dismiss::in_menu_bar(at) && !dismiss::within(at, self.status_frame()) {
-            self.hide();
-        }
+        let own_icon = dismiss::within(at, self.status_frame());
+        self.leave_if(Outside::Click { own_icon });
     }
 
     fn switch_to(&self, page: Page) {
@@ -1269,6 +1361,11 @@ impl App {
             self.ui().system.stop();
         }
         if previous != page {
+            match previous {
+                Page::Apps => self.ui().apps.on_hide(),
+                Page::Cleaner => self.ui().cleaner.on_hide(),
+                _ => {}
+            }
             self.stop_recording();
             if previous == Page::Notes {
                 self.flush();
@@ -1292,8 +1389,10 @@ impl App {
                 ui.history.refresh(self);
                 ui.history.focus();
             }
-            Page::System => ui.system.start(),
             Page::Recorder => ui.recorder.rebuild(self),
+            Page::System => ui.system.start(),
+            Page::Apps => ui.apps.on_show(self),
+            Page::Cleaner => ui.cleaner.on_show(self),
             Page::Other => ui.other.rebuild(self),
             Page::Settings => ui.settings.rebuild(self),
         }
@@ -1316,15 +1415,26 @@ impl App {
         self.ui().notes.create(&self.notes);
     }
 
+    /// Closes the panel on request (Esc, its icon or shortcut, or to step aside).
     pub fn hide(&self) {
+        self.close(Closed::Asked);
+    }
+
+    /// Takes the panel off the screen. This is all it does: the panel's own timers stop
+    /// because nobody can see them, but nothing the user started (recording, clipboard
+    /// watching, utilities, hotkeys) is touched.
+    fn close(&self, how: Closed) {
         let Some(ui) = self.ui.get() else { return };
         if !ui.window.visible() {
             return;
         }
+        self.guarded(|g| g.hidden(dismissal::now(), how));
         self.stop_recording();
         self.watcher.stop();
         // Nothing is read while nobody can see it.
         ui.system.stop();
+        ui.apps.on_hide();
+        ui.cleaner.on_hide();
         ui.notes.flush(&self.notes);
         ui.window.hide();
         self.update_meter();
@@ -1334,8 +1444,8 @@ impl App {
         ui.history.release();
     }
 
-    /// The panel stays open when you switch to something else; only what you typed is
-    /// written out straight away.
+    /// The panel lost the keyboard (a chooser opened, or the user went elsewhere and the
+    /// panel is about to close): what was typed is written out straight away.
     pub fn resigned_key(&self) {
         self.stop_recording();
         self.flush();
@@ -1453,7 +1563,7 @@ impl App {
                             self.choose(id, Choice::Standard);
                         }
                     }
-                    Page::System | Page::Recorder | Page::Other | Page::Settings => {}
+                    Page::Recorder | Page::System | Page::Apps | Page::Cleaner | Page::Other | Page::Settings => {}
                 }
                 return true;
             }

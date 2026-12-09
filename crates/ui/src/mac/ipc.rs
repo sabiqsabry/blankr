@@ -29,6 +29,16 @@ pub fn post(message: &str, value: &str) {
 
 /// Calls `handler` on the main thread for as long as the program runs.
 pub fn observe(message: &str, handler: impl Fn(String) + 'static) {
+    listen(&full_name(message), handler);
+}
+
+/// The same for a notification the system itself posts, such as
+/// `AppleInterfaceThemeChangedNotification`, whose name is not this app's.
+pub fn observe_system(name: &str, handler: impl Fn() + 'static) {
+    listen(&ns(name), move |_| handler());
+}
+
+fn listen(name: &NSString, handler: impl Fn(String) + 'static) {
     let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
         // SAFETY: the center passes a valid notification.
         let object: Option<Retained<AnyObject>> = unsafe { notification.as_ref() }.object();
@@ -38,7 +48,7 @@ pub fn observe(message: &str, handler: impl Fn(String) + 'static) {
     // SAFETY: delivered on the main queue, so the handler stays on the main thread.
     let token = unsafe {
         NSDistributedNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-            Some(&full_name(message)),
+            Some(name),
             None,
             Some(&NSOperationQueue::mainQueue()),
             &block,

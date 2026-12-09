@@ -1,0 +1,587 @@
+//! The gate. Nothing is listed or removed unless [`Policy::check`] (and, just before
+//! removal, [`Policy::authorize`]) says yes.
+//!
+//! The rule is deliberately narrow: a path is acceptable only when it is a direct child
+//! of one of a short list of folders ("roots"), has a name that is not protected, and
+//! belongs to the current user. Everything else, including every folder that merely
+//! contains a root, is refused. Nothing here follows a symbolic link.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// What is done to an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Moved to the Trash or Recycle Bin, so it can be put back.
+    Trash,
+    /// Removed for good. Only ever for what is already in the Trash.
+    Delete,
+}
+
+/// What the direct children of a root may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// Any file or folder: moved to the Trash.
+    Items,
+    /// Only application bundles (`*.app`): moved to the Trash.
+    Apps,
+    /// Only property lists (`*.plist`): moved to the Trash.
+    Plists,
+    /// The Trash itself: its contents may be deleted, and nothing else may.
+    Bin,
+}
+
+#[derive(Debug, Clone)]
+pub struct Root {
+    pub dir: PathBuf,
+    pub shape: Shape,
+}
+
+impl Root {
+    pub fn new(dir: impl Into<PathBuf>, shape: Shape) -> Root {
+        Root { dir: dir.into(), shape }
+    }
+}
+
+/// Why a path was refused, in words a person can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    NotAbsolute,
+    ParentReference,
+    /// Not in a place the Cleaner is allowed to touch.
+    OutsideAllowList,
+    /// A folder that holds what the Cleaner may touch, or a place people keep their things.
+    ProtectedLocation,
+    /// System items, other people's accounts, or this program's own data.
+    ProtectedName,
+    OwnData,
+    /// Not the right kind of file for that place, or the wrong action.
+    WrongKind,
+    NotYours,
+    /// A link stands where a real folder should.
+    SymlinkedParent,
+    /// It is no longer there.
+    Gone,
+}
+
+impl Refusal {
+    pub fn text(self) -> &'static str {
+        match self {
+            Refusal::NotAbsolute | Refusal::ParentReference => "The path isn't a plain, full path.",
+            Refusal::OutsideAllowList => "It is outside the folders the Cleaner may touch.",
+            Refusal::ProtectedLocation => "It is a folder that is never touched.",
+            Refusal::ProtectedName => "It belongs to the system or to another account, so it is kept.",
+            Refusal::OwnData => "It holds this program's own notes and settings, so it is kept.",
+            Refusal::WrongKind => "It is not the kind of item that may be removed from there.",
+            Refusal::NotYours => {
+                "The system needs your permission to remove this one. Remove it yourself in Finder or File Explorer."
+            }
+            Refusal::SymlinkedParent => "A link stands in place of its folder, so it is left alone.",
+            Refusal::Gone => "It was already gone.",
+        }
+    }
+}
+
+/// Names that are never removed from any root, in lowercase. They are the places people
+/// keep things, and the folders that hold everything else.
+const PROTECTED: &[&str] = &[
+    "desktop",
+    "documents",
+    "downloads",
+    "movies",
+    "music",
+    "pictures",
+    "public",
+    "library",
+    "applications",
+    "keychains",
+    "mobile documents",
+    "mail",
+    "messages",
+    "photos",
+    "photos library",
+    "photos library.photoslibrary",
+    "addressbook",
+    "mobilesync",
+    "cloudstorage",
+    "icloud",
+    "calendars",
+    "safari",
+    "knowledge",
+    "dock",
+    "syncservices",
+    "callhistorydb",
+    "diagnosticreports",
+    "crashreporter",
+    "byhost",
+    "application support",
+    "caches",
+    "logs",
+    "preferences",
+    "containers",
+    "group containers",
+    "saved application state",
+    "httpstorages",
+    "webkit",
+    "cookies",
+    "launchagents",
+    "application scripts",
+    "system",
+    "microsoft",
+    "windows",
+    "packages",
+    "temp",
+    "programs",
+    "low",
+    "locallow",
+    "roaming",
+    "local",
+    "appdata",
+    "d3dscache",
+    "publishers",
+    "virtualstore",
+    "comms",
+    "connecteddevices",
+    "crashdumps",
+    "wer",
+];
+
+const SUFFIXES: &[&str] = &[".plist", ".app", ".savedstate", ".binarycookies"];
+
+pub struct Policy {
+    roots: Vec<Root>,
+    /// Lowercase names, without a trailing full stop, of data that is never touched.
+    own: Vec<String>,
+    /// Only items owned by this user may go. `None` where the system has no such idea.
+    uid: Option<u32>,
+}
+
+impl Policy {
+    pub fn new(roots: Vec<Root>, own: &[&str], uid: Option<u32>) -> Policy {
+        let own = own.iter().map(|n| n.trim_end_matches('.').to_lowercase()).filter(|n| !n.is_empty()).collect();
+        Policy { roots, own, uid }
+    }
+
+    /// The macOS rules for this home folder. `own` lists the names of this program's own
+    /// data (its folder, its bundle identifiers and its name). `None` if the home folder
+    /// does not look like one.
+    pub fn mac(home: &Path, user_temp: Option<&Path>, own: &[&str]) -> Option<Policy> {
+        if !sane(home) {
+            return None;
+        }
+        let lib = home.join("Library");
+        let items = |p: &str| Root::new(lib.join(p), Shape::Items);
+        let mut roots = vec![
+            items("Application Support"),
+            items("Caches"),
+            items("Logs"),
+            items("Logs/DiagnosticReports"),
+            items("Logs/CrashReporter"),
+            items("Saved Application State"),
+            items("Containers"),
+            items("Group Containers"),
+            items("HTTPStorages"),
+            items("WebKit"),
+            items("Cookies"),
+            items("Application Scripts"),
+            Root::new(lib.join("Preferences"), Shape::Plists),
+            Root::new(lib.join("Preferences/ByHost"), Shape::Plists),
+            Root::new(lib.join("LaunchAgents"), Shape::Plists),
+            Root::new("/Applications", Shape::Apps),
+            Root::new(home.join("Applications"), Shape::Apps),
+            Root::new(home.join(".Trash"), Shape::Bin),
+        ];
+        if let Some(temp) = user_temp.filter(|t| sane(t)) {
+            roots.push(Root::new(temp, Shape::Items));
+        }
+        Some(Policy::new(roots, own, current_uid()))
+    }
+
+    /// The Windows rules. `local` is `%LOCALAPPDATA%`; `roaming` is `%APPDATA%`.
+    pub fn windows(roaming: &Path, local: &Path, temp: Option<&Path>, own: &[&str]) -> Option<Policy> {
+        if !sane(roaming) || !sane(local) {
+            return None;
+        }
+        let items = |p: PathBuf| Root::new(p, Shape::Items);
+        let mut roots = vec![
+            items(roaming.to_path_buf()),
+            items(local.to_path_buf()),
+            items(local.join("CrashDumps")),
+            items(local.join("Microsoft").join("Windows").join("WER").join("ReportArchive")),
+            items(local.join("Microsoft").join("Windows").join("WER").join("ReportQueue")),
+        ];
+        if let Some(temp) = temp.filter(|t| sane(t)) {
+            roots.push(items(temp.to_path_buf()));
+        }
+        Some(Policy::new(roots, own, None))
+    }
+
+    pub fn roots(&self) -> &[Root] {
+        &self.roots
+    }
+
+    /// Whether the Cleaner must never act on this path, whatever the action.
+    pub fn is_protected(&self, path: &Path) -> bool {
+        self.check(path, Action::Trash).is_err() && self.check(path, Action::Delete).is_err()
+    }
+
+    /// Looks only at the path's text. The answer is the shape of the root it sits in.
+    pub fn classify(&self, path: &Path) -> Result<Shape, Refusal> {
+        if !path.is_absolute() {
+            return Err(Refusal::NotAbsolute);
+        }
+        let text = path.to_string_lossy();
+        if text.split(['/', '\\']).any(|part| part == ".." || part == ".") {
+            return Err(Refusal::ParentReference);
+        }
+        let Some(parent) = path.parent() else { return Err(Refusal::ProtectedLocation) };
+        let Some(root) = self.roots.iter().find(|r| same(&r.dir, parent)) else {
+            // A root itself, or a folder that holds one, is a place that is never touched.
+            let holds_a_root = self.roots.iter().any(|r| same(&r.dir, path) || starts_with(&r.dir, path));
+            return Err(if holds_a_root { Refusal::ProtectedLocation } else { Refusal::OutsideAllowList });
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if name.is_empty() || name.starts_with('.') || name.contains("com.apple.") {
+            return Err(Refusal::ProtectedName);
+        }
+        let stem = SUFFIXES.iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+        if PROTECTED.contains(&name.as_str()) || PROTECTED.contains(&stem) {
+            return Err(Refusal::ProtectedName);
+        }
+        let names = [name.as_str(), stem];
+        if self.own.iter().any(|o| {
+            names.iter().any(|n| *n == o.as_str() || n.starts_with(&format!("{o}.")) || n.starts_with(&format!("{o} ")))
+        }) {
+            return Err(Refusal::OwnData);
+        }
+        let right_kind = match root.shape {
+            Shape::Apps => name.ends_with(".app"),
+            Shape::Plists => name.ends_with(".plist"),
+            Shape::Items | Shape::Bin => true,
+        };
+        if right_kind { Ok(root.shape) } else { Err(Refusal::WrongKind) }
+    }
+
+    /// [`classify`](Self::classify), and the action must suit the root: only what is in
+    /// the Trash is ever deleted, and what is in the Trash is never "moved to the Trash".
+    pub fn check(&self, path: &Path, action: Action) -> Result<(), Refusal> {
+        let shape = self.classify(path)?;
+        match (shape, action) {
+            (Shape::Bin, Action::Delete) => Ok(()),
+            (Shape::Bin, Action::Trash) | (_, Action::Delete) => Err(Refusal::WrongKind),
+            _ => Ok(()),
+        }
+    }
+
+    /// The last gate, run immediately before removal: the path's text, then the disk. The
+    /// root must be a real folder, the item must exist and belong to this user. The item
+    /// itself may be a link (which is then all that goes); nothing is followed.
+    pub fn authorize(&self, path: &Path, action: Action) -> Result<(), Refusal> {
+        self.check(path, action)?;
+        let parent = path.parent().ok_or(Refusal::ProtectedLocation)?;
+        match fs::symlink_metadata(parent) {
+            Ok(m) if m.file_type().is_symlink() => return Err(Refusal::SymlinkedParent),
+            Ok(m) if !m.is_dir() => return Err(Refusal::SymlinkedParent),
+            Ok(_) => {}
+            Err(_) => return Err(Refusal::Gone),
+        }
+        let meta = fs::symlink_metadata(path).map_err(|_| Refusal::Gone)?;
+        if let Some(uid) = self.uid
+            && owner(&meta) != Some(uid)
+        {
+            return Err(Refusal::NotYours);
+        }
+        Ok(())
+    }
+}
+
+/// A folder deep enough to be a real home or application-data folder.
+fn sane(path: &Path) -> bool {
+    path.is_absolute()
+        && path.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2
+        && !path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+fn lower(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches(['/', '\\']).to_lowercase()
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    lower(a) == lower(b)
+}
+
+/// Whether `inner` lies below `outer`.
+fn starts_with(inner: &Path, outer: &Path) -> bool {
+    let (inner, outer) = (lower(inner), lower(outer));
+    inner.len() > outer.len() && inner.starts_with(&outer) && matches!(inner.as_bytes()[outer.len()], b'/' | b'\\')
+}
+
+#[cfg(unix)]
+fn owner(meta: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.uid())
+}
+
+#[cfg(not(unix))]
+fn owner(_meta: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// The user running this program, where the system has such a thing.
+#[cfg(unix)]
+pub fn current_uid() -> Option<u32> {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments, cannot fail and touches no memory.
+    Some(unsafe { geteuid() })
+}
+
+#[cfg(not(unix))]
+pub fn current_uid() -> Option<u32> {
+    None
+}
+
+/// Whether a path looks like a macOS per-user temporary folder (`confstr` gives
+/// `/var/folders/xx/yyyy/T/`). Anything else is not trusted as the temp root.
+pub fn plausible_mac_temp(path: &Path) -> bool {
+    let text = lower(path);
+    (text.starts_with("/var/folders/") || text.starts_with("/private/var/folders/")) && text.ends_with("/t")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cleaner::testing::Tree;
+
+    fn policy(home: &Path) -> Policy {
+        Policy::mac(home, Some(&home.join("tmp/T")), &["Mine", "sibling", "com.mine", "com.sibling", "mine."]).unwrap()
+    }
+
+    fn home() -> PathBuf {
+        PathBuf::from("/Users/test")
+    }
+
+    fn ok(p: &Policy, path: &str) -> bool {
+        p.check(Path::new(path), Action::Trash).is_ok()
+    }
+
+    #[test]
+    fn allows_exact_children_of_the_roots() {
+        let p = policy(&home());
+        assert!(ok(&p, "/Users/test/Library/Caches/com.foo.Bar"));
+        assert!(ok(&p, "/Users/test/Library/Application Support/Foo"));
+        assert!(ok(&p, "/Users/test/Library/Preferences/com.foo.Bar.plist"));
+        assert!(ok(&p, "/Users/test/Library/Preferences/ByHost/com.foo.Bar.1234.plist"));
+        assert!(ok(&p, "/Applications/Foo.app"));
+        assert!(ok(&p, "/Users/test/Applications/Foo.app"));
+        assert!(ok(&p, "/Users/test/tmp/T/old-file"));
+        assert!(ok(&p, "/Users/test/Library/Logs/DiagnosticReports/x.ips"));
+    }
+
+    #[test]
+    fn refuses_roots_and_their_parents() {
+        let p = policy(&home());
+        for path in [
+            "/",
+            "/System",
+            "/System/Applications/Safari.app",
+            "/Library",
+            "/Library/Caches/foo",
+            "/usr",
+            "/usr/local/bin",
+            "/bin",
+            "/private",
+            "/private/etc",
+            "/Applications",
+            "/Users/test",
+            "/Users/test/Desktop",
+            "/Users/test/Documents",
+            "/Users/test/Downloads",
+            "/Users/test/Movies",
+            "/Users/test/Music",
+            "/Users/test/Pictures",
+            "/Users/test/Library",
+            "/Users/test/Library/Mobile Documents",
+            "/Users/test/Library/Keychains",
+            "/Users/test/Library/Application Support",
+            "/Users/test/Library/Preferences",
+            "/Users/test/Library/Caches",
+            "/Users/test/Library/Messages",
+            "/Users/test/Library/Mail",
+            "/Users/test/Library/Group Containers",
+            "/Users/test/.Trash",
+            "/Users/test/tmp/T",
+            "/Users/test/Documents/report.txt",
+            "/Users/test/Desktop/x",
+            "/Users/test/Library/Mobile Documents/com~apple~CloudDocs",
+            "/Users/test/Library/Keychains/login.keychain-db",
+        ] {
+            assert!(!ok(&p, path), "{path} must be refused");
+            assert!(p.is_protected(Path::new(path)), "{path} must be protected");
+        }
+    }
+
+    #[test]
+    fn refuses_deeper_paths() {
+        let p = policy(&home());
+        assert!(!ok(&p, "/Users/test/Library/Caches/com.foo.Bar/data"));
+        assert!(!ok(&p, "/Users/test/Library/Application Support/Foo/notes.db"));
+        assert!(!ok(&p, "/Applications/Foo.app/Contents"));
+        assert!(!ok(&p, "/Users/test/Library/Logs/DiagnosticReports"));
+    }
+
+    #[test]
+    fn refuses_apple_items() {
+        let p = policy(&home());
+        assert!(!ok(&p, "/Users/test/Library/Caches/com.apple.Safari"));
+        assert!(!ok(&p, "/Users/test/Library/Preferences/com.apple.finder.plist"));
+        assert!(!ok(&p, "/Users/test/Library/Group Containers/group.com.apple.notes"));
+        assert!(!ok(&p, "/Users/test/Library/Containers/com.apple.mail"));
+        assert!(!ok(&p, "/Users/test/Library/Caches/COM.APPLE.thing"));
+    }
+
+    #[test]
+    fn refuses_own_data() {
+        let p = policy(&home());
+        for path in [
+            "/Users/test/Library/Application Support/Mine",
+            "/Users/test/Library/Application Support/sibling",
+            "/Users/test/Library/Application Support/mine",
+            "/Users/test/Library/Caches/com.mine.app",
+            "/Users/test/Library/Caches/com.mine.app.panel",
+            "/Users/test/Library/Preferences/com.mine.app.plist",
+            "/Users/test/Library/Preferences/com.sibling.app.plist",
+            "/Users/test/Library/Containers/com.mine.test",
+            "/Applications/mine..app",
+            "/Applications/sibling.app",
+            "/Applications/mine. panel.app",
+        ] {
+            assert_eq!(p.classify(Path::new(path)), Err(Refusal::OwnData), "{path}");
+        }
+        // Names that merely start the same way are someone else's.
+        assert!(ok(&p, "/Users/test/Library/Caches/minefoo"));
+        assert!(ok(&p, "/Users/test/Library/Caches/siblings"));
+    }
+
+    #[test]
+    fn refuses_odd_paths() {
+        let p = policy(&home());
+        assert_eq!(p.classify(Path::new("Library/Caches/x")), Err(Refusal::NotAbsolute));
+        assert_eq!(p.classify(Path::new("/Users/test/Library/Caches/../Documents")), Err(Refusal::ParentReference));
+        assert_eq!(p.classify(Path::new("/Users/test/Library/Caches/./foo")), Err(Refusal::ParentReference));
+        assert_eq!(p.classify(Path::new("/Users/test/Library/Caches/.hidden")), Err(Refusal::ProtectedName));
+        assert_eq!(p.classify(Path::new("/Users/test/Library/Caches/.DS_Store")), Err(Refusal::ProtectedName));
+        assert_eq!(p.classify(Path::new("")), Err(Refusal::NotAbsolute));
+        assert_eq!(p.classify(Path::new("/Users/test/Library/Preferences/notaplist")), Err(Refusal::WrongKind));
+        assert_eq!(p.classify(Path::new("/Applications/Utility")), Err(Refusal::WrongKind));
+        assert_eq!(p.classify(Path::new("/Users/test2/Library/Caches/foo")), Err(Refusal::OutsideAllowList));
+        assert_eq!(p.classify(Path::new("/Users/other/Library/Caches/foo")), Err(Refusal::OutsideAllowList));
+    }
+
+    #[test]
+    fn actions_suit_their_roots() {
+        let p = policy(&home());
+        let bin = Path::new("/Users/test/.Trash/old.txt");
+        assert_eq!(p.check(bin, Action::Delete), Ok(()));
+        assert_eq!(p.check(bin, Action::Trash), Err(Refusal::WrongKind));
+        let cache = Path::new("/Users/test/Library/Caches/com.foo.Bar");
+        assert_eq!(p.check(cache, Action::Delete), Err(Refusal::WrongKind));
+        assert_eq!(p.check(cache, Action::Trash), Ok(()));
+        let app = Path::new("/Applications/Foo.app");
+        assert_eq!(p.check(app, Action::Delete), Err(Refusal::WrongKind));
+    }
+
+    #[test]
+    fn case_does_not_get_around_protection() {
+        let p = policy(&home());
+        assert!(!ok(&p, "/Users/test/library/caches/../x"));
+        assert!(!ok(&p, "/Users/test/Library/Preferences/COM.APPLE.x.plist"));
+        assert!(!ok(&p, "/USERS/TEST/DOCUMENTS"));
+        assert!(!ok(&p, "/Users/test/Library/Application Support/MOBILE DOCUMENTS"));
+    }
+
+    #[test]
+    fn a_silly_home_gives_no_policy() {
+        assert!(Policy::mac(Path::new("/"), None, &[]).is_none());
+        assert!(Policy::mac(Path::new("/Users"), None, &[]).is_none());
+        assert!(Policy::mac(Path::new("relative/home"), None, &[]).is_none());
+        assert!(Policy::mac(Path::new("/Users/x/../y"), None, &[]).is_none());
+    }
+
+    #[test]
+    fn untrusted_temp_is_not_a_root() {
+        let p = Policy::mac(&home(), Some(Path::new("/tmp")), &[]).unwrap();
+        assert!(!ok(&p, "/tmp/foo"));
+        assert!(plausible_mac_temp(Path::new("/var/folders/ab/cdef123/T/")));
+        assert!(plausible_mac_temp(Path::new("/private/var/folders/ab/cdef123/T")));
+        assert!(!plausible_mac_temp(Path::new("/var/folders/ab/cdef123/C")));
+        assert!(!plausible_mac_temp(Path::new("/private")));
+        assert!(!plausible_mac_temp(Path::new("/tmp")));
+    }
+
+    #[test]
+    fn windows_rules() {
+        let p = Policy::windows(
+            Path::new("/C/Users/t/AppData/Roaming"),
+            Path::new("/C/Users/t/AppData/Local"),
+            Some(Path::new("/C/Users/t/AppData/Local/Temp")),
+            &["Mine", "sibling"],
+        )
+        .unwrap();
+        let ok = |s: &str| p.check(Path::new(s), Action::Trash).is_ok();
+        assert!(ok("/C/Users/t/AppData/Roaming/Slack"));
+        assert!(ok("/C/Users/t/AppData/Local/Slack"));
+        assert!(ok("/C/Users/t/AppData/Local/Temp/old.tmp"));
+        assert!(ok("/C/Users/t/AppData/Local/CrashDumps/app.dmp"));
+        assert!(ok("/C/Users/t/AppData/Local/Microsoft/Windows/WER/ReportArchive/x"));
+        assert!(!ok("/C/Users/t/AppData/Local/Temp"));
+        assert!(!ok("/C/Users/t/AppData/Local/Microsoft"));
+        assert!(!ok("/C/Users/t/AppData/Roaming/Microsoft"));
+        assert!(!ok("/C/Users/t/AppData/Local/Packages"));
+        assert!(!ok("/C/Users/t/AppData/Local/MINE"));
+        assert!(!ok("/C/Users/t/AppData/Roaming/sibling"));
+        assert!(!ok("/C/Users/t/AppData"));
+        assert!(!ok("/C/Users/t/Documents"));
+        assert!(!ok("/C/Windows/Temp/x"));
+        assert!(!ok("/C/Program Files/Slack"));
+        assert!(!ok("/C/Users/t/AppData/Roaming/Slack/../../Documents"));
+    }
+
+    #[test]
+    fn authorize_checks_the_disk() {
+        let tree = Tree::new("authorize");
+        let home = tree.home();
+        let p = Policy::mac(&home, None, &[]).unwrap();
+        let cache = tree.home_file("Library/Caches/com.foo.Bar/data", b"x");
+        let cache = cache.parent().unwrap().to_path_buf();
+        assert_eq!(p.authorize(&cache, Action::Trash), Ok(()));
+        assert_eq!(p.authorize(&home.join("Library/Caches/com.gone.App"), Action::Trash), Err(Refusal::Gone));
+        // Somebody else's.
+        let strange = Policy::new(p.roots().to_vec(), &[], Some(current_uid().unwrap().wrapping_add(1)));
+        assert_eq!(strange.authorize(&cache, Action::Trash), Err(Refusal::NotYours));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let tree = Tree::new("links");
+        let home = tree.home();
+        let p = Policy::mac(&home, None, &[]).unwrap();
+        let outside = tree.dir("outside/precious");
+        tree.dir("home/Library/Caches");
+        // A link inside a root may itself go; what it points at is not touched.
+        let link = home.join("Library/Caches/com.foo.Link");
+        symlink(&outside, &link).unwrap();
+        assert_eq!(p.authorize(&link, Action::Trash), Ok(()));
+        // A path through a link is not a direct child of any root.
+        assert!(p.check(&link.join("precious"), Action::Trash).is_err());
+        // A root that is really a link is refused.
+        let real = tree.dir("elsewhere/Logs");
+        std::fs::remove_dir_all(home.join("Library/Logs")).ok();
+        symlink(&real, home.join("Library/Logs")).unwrap();
+        tree.file("elsewhere/Logs/thing.log", b"x");
+        assert_eq!(p.authorize(&home.join("Library/Logs/thing.log"), Action::Trash), Err(Refusal::SymlinkedParent));
+    }
+}

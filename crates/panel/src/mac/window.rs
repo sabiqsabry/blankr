@@ -1,7 +1,9 @@
 //! The floating panel under the menu bar icon. It takes the keyboard without bringing
-//! blankr. forward, so the app you were in stays active and can receive a paste. It stays
-//! open, above other windows and on every desktop, until it is closed or another menu
-//! bar item is used.
+//! blankr. forward, so the app you were in stays active and can receive a paste. It floats
+//! above other windows and on every desktop until the user closes it or leaves it: a click
+//! elsewhere, another menu bar item or another program (see `crate::dismissal`). Opening
+//! and closing use the system's utility-window fade, which AppKit finishes or reverses if
+//! the panel is toggled again meanwhile; with Reduce Motion on there is no animation.
 
 use blankr_ui::mac::{Backdrop, Edge, Glass, IconButton, Style, mtm, ns, rect};
 use objc2::rc::Retained;
@@ -10,7 +12,7 @@ use objc2::{MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSEventModifierFlags, NSFontWeightRegular, NSMenu, NSMenuItem, NSPanel,
     NSScreen, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -25,15 +27,17 @@ const HEADER: f64 = 44.0;
 const RADIUS: f64 = 16.0;
 /// Above ordinary windows and full-screen apps, like a menu.
 const LEVEL: isize = 25;
-const TAB_WIDTH: f64 = 44.0;
+const TAB_WIDTH: f64 = 38.0;
 /// Every tab, and the settings.
 pub const PAGES: usize = TABS.len() + 1;
 /// The tabs, in order: the page, its symbol and its name.
-const TABS: [(Page, &str, &str); 5] = [
+const TABS: [(Page, &str, &str); 7] = [
     (Page::Notes, "note.text", "Quick Notes"),
     (Page::Clipboard, "list.clipboard", "Clipboard History"),
-    (Page::System, "speedometer", "System Monitor"),
     (Page::Recorder, "record.circle", blankr_recorder::text::TAB),
+    (Page::System, "speedometer", "System Monitor"),
+    (Page::Apps, "square.stack", "App Manager"),
+    (Page::Cleaner, "sparkles", "Cleaner"),
     (Page::Other, "square.grid.2x2", "Other"),
 ];
 
@@ -64,10 +68,12 @@ fn index(page: Page) -> usize {
     match page {
         Page::Notes => 0,
         Page::Clipboard => 1,
-        Page::System => 2,
-        Page::Recorder => 3,
-        Page::Other => 4,
-        Page::Settings => 5,
+        Page::Recorder => 2,
+        Page::System => 3,
+        Page::Apps => 4,
+        Page::Cleaner => 5,
+        Page::Other => 6,
+        Page::Settings => 7,
     }
 }
 
@@ -161,6 +167,13 @@ impl PanelWindow {
         self.glass.refresh();
     }
 
+    /// Has everything in the panel draw again, after the system's appearance changed.
+    pub fn redraw(&self) {
+        if let Some(content) = self.panel.contentView() {
+            blankr_ui::mac::redraw_all(&content);
+        }
+    }
+
     pub fn show_page(&self, page: Page) {
         for (i, view) in self.pages.iter().enumerate() {
             view.setHidden(i != index(page));
@@ -205,10 +218,21 @@ impl PanelWindow {
         self.panel.setFrame_display(NSRect::new(NSPoint::new(x, top - height), NSSize::new(WIDTH, height)), true);
     }
 
+    /// The system's fade, unless the user asked for less motion.
+    fn set_animation(&self) {
+        let reduce = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        self.panel.setAnimationBehavior(if reduce {
+            NSWindowAnimationBehavior::None
+        } else {
+            NSWindowAnimationBehavior::UtilityWindow
+        });
+    }
+
     pub fn show(&self) {
         if blankr_ui::mac::offscreen() {
             return;
         }
+        self.set_animation();
         if blankr_ui::mac::underneath() {
             self.panel.setLevel(-1);
             self.panel.orderFrontRegardless();
@@ -228,6 +252,7 @@ impl PanelWindow {
     }
 
     pub fn hide(&self) {
+        self.set_animation();
         self.panel.orderOut(None);
     }
 
@@ -240,12 +265,11 @@ impl PanelWindow {
         if !self.has_keyboard() {
             return;
         }
-        let animation = self.panel.animationBehavior();
         self.panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
         // Leaving the screen is what makes macOS return the keyboard.
         self.panel.orderOut(None);
         self.panel.orderFrontRegardless();
-        self.panel.setAnimationBehavior(animation);
+        self.set_animation();
     }
 }
 

@@ -4,6 +4,8 @@
 
 use std::sync::OnceLock;
 
+use blankr_core::mark::{BLANKR_MARK, BUDDI_MARK, Mark};
+
 #[derive(Debug)]
 pub struct Product {
     /// As people see it.
@@ -21,6 +23,8 @@ pub struct Product {
     pub shifted_shortcuts: bool,
     /// The other product, which may be installed alongside.
     pub companion: Companion,
+    /// Its brand mark in one colour, for the menu bar and the tray.
+    pub mark: &'static Mark,
 }
 
 #[derive(Debug)]
@@ -45,6 +49,7 @@ pub const BLANKR: Product = Product {
     has_editor: true,
     shifted_shortcuts: false,
     companion: Companion { name: "buddi", id: "com.buddi.app", mac_panel: "com.buddi.app" },
+    mark: &BLANKR_MARK,
 };
 
 /// The panel as an app of its own. Always written in lowercase, without a full stop.
@@ -56,6 +61,7 @@ pub const BUDDI: Product = Product {
     has_editor: false,
     shifted_shortcuts: true,
     companion: Companion { name: "blankr.", id: "com.blankr.app", mac_panel: "com.blankr.app.panel" },
+    mark: &BUDDI_MARK,
 };
 
 static PRODUCT: OnceLock<&Product> = OnceLock::new();
@@ -85,6 +91,7 @@ mod tests {
         assert_ne!(BLANKR.folder.to_lowercase(), BUDDI.folder.to_lowercase());
         assert_ne!(BLANKR.panel_program, BUDDI.panel_program);
         assert_ne!(BLANKR.shifted_shortcuts, BUDDI.shifted_shortcuts);
+        assert_ne!(BLANKR.mark, BUDDI.mark);
         for (one, other) in [(&BLANKR, &BUDDI), (&BUDDI, &BLANKR)] {
             let suffix = if other.has_editor { PANEL_SUFFIX } else { "" };
             assert_eq!((one.companion.name, one.companion.id), (other.name, other.id));

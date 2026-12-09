@@ -1,5 +1,7 @@
-//! The floating panel beside the tray icon. It stays open, above other windows, until it
-//! is closed. With glass on, all of it shows Windows' frosted material.
+//! The floating panel beside the tray icon. It floats above other windows until the user
+//! closes it or leaves it: a click elsewhere, another tray icon or another program (see
+//! `crate::dismissal` and `dismiss.rs`). It opens and closes at once, without animation.
+//! With glass on, all of it shows Windows' frosted material.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -30,14 +32,16 @@ pub const HEADER: f64 = 44.0;
 const MARGIN: f64 = 8.0;
 
 /// The tabs in order: what each is called, its symbol and its page.
-const TABS: [(&str, &str, Page); 5] = [
+const TABS: [(&str, &str, Page); 7] = [
     ("Quick Notes", "\u{E70B}", Page::Notes),
     ("Clipboard History", "\u{E77F}", Page::Clipboard),
-    ("System Monitor", "\u{E9D9}", Page::System),
     (blankr_recorder::text::TAB, "\u{E7C8}", Page::Recorder),
+    ("System Monitor", "\u{E9D9}", Page::System),
+    ("App Manager", "\u{E7B8}", Page::Apps),
+    ("Cleaner", "\u{E74D}", Page::Cleaner),
     ("Other", "\u{E71D}", Page::Other),
 ];
-const TAB_WIDTH: f64 = 44.0;
+const TAB_WIDTH: f64 = 38.0;
 
 /// What the header's buttons need to know to draw themselves.
 struct Header {
@@ -48,7 +52,7 @@ struct Header {
 pub struct PanelWindow {
     pub hwnd: HWND,
     header: Surface,
-    tabs: [Button; 5],
+    tabs: [Button; TABS.len()],
     gear: Button,
     state: Rc<Header>,
 }
@@ -78,7 +82,7 @@ impl PanelWindow {
                     None
                 }
                 // Always drawn as the active window, so the glass doesn't turn flat
-                // while the panel stays open beside other programs. The -1 stops
+                // while the panel is open beside other programs. The -1 stops
                 // Windows from painting its own frame over the panel's edges.
                 // SAFETY: the usual handling of this message for this window.
                 WM_NCACTIVATE => Some(unsafe { DefWindowProcW(hwnd, message, WPARAM(1), LPARAM(-1)) }),

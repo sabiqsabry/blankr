@@ -4,6 +4,7 @@ mod button;
 mod directories;
 mod glass;
 mod ipc;
+mod mark;
 mod prefs;
 mod text;
 mod view;
@@ -11,7 +12,8 @@ mod view;
 pub use button::{IconButton, Style};
 pub use directories::{data_directory, user_directory};
 pub use glass::{Glass, bubble, on_display_options_changed, reduce_transparency, round_bubble};
-pub use ipc::{observe, post};
+pub use ipc::{observe, observe_system, post};
+pub use mark::mark_image;
 pub use prefs::Prefs;
 pub use text::{apply_edit, toggle_checkbox_at};
 pub use view::{Backdrop, Edge};
@@ -151,6 +153,14 @@ pub fn snapshot(view: &objc2_app_kit::NSView, path: &str) {
 pub fn pretend_system_appearance(dark: bool) {
     PRETENDED.set(Some(dark));
     use_appearance(CHOSEN.get());
+}
+
+/// Has a view and everything inside it draw again, with the appearance now in effect.
+pub fn redraw_all(view: &NSView) {
+    view.setNeedsDisplay(true);
+    for child in view.subviews().iter() {
+        redraw_all(&child);
+    }
 }
 
 // Text and symbols

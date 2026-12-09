@@ -1,6 +1,7 @@
 //! The menu bar (macOS) or system tray (Windows) panel: Quick Notes, Clipboard History
 //! and utilities. blankr. and buddi both run this, each as its own [`Product`].
 
+mod dismissal;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]

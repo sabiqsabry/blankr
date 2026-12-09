@@ -46,14 +46,16 @@ Shortcuts use ⌘ on macOS and Ctrl on Windows.
 
 ## The panel
 
-An icon in the macOS menu bar or the Windows system tray opens a small panel. It stays open while you work in other windows, and closes when you click the icon again, press Esc, or click another menu bar or tray item. Switch it on from the editor's side panel; it can start when you sign in.
+An icon in the macOS menu bar or the Windows system tray opens a small panel. It closes when you click the icon again, press Esc, click anywhere outside it, or switch to another program; closing only hides it, so recording and the other tools keep going. Switch it on from the editor's side panel; it can start when you sign in.
 
 | Tab | What it does |
 |---|---|
 | **Quick Notes** | Notes that save as you type. |
 | **Clipboard History** | Searchable history of text, images and files, with pins, limits, and excluded apps. Off until you turn it on. |
-| **System Monitor** | Processor, memory, network, storage, graphics, battery, temperature and system details, with gauges and live charts. It reads the computer only while you are looking. |
 | **Recorder** | Record your screen (all of it or an area) to an MP4, or your voice to an M4A, straight to your Desktop. |
+| **System Monitor** | Processor, memory, network, storage, graphics, battery, temperature and system details, with gauges and live charts. It reads the computer only while you are looking. |
+| **App Manager** | Running apps with their memory use (an app's helper processes are counted together), plain Quit and confirmed Force Quit. An optional **Quit Apps on Close** switch (macOS, off by default) quits an app when its last window closes, with a list of apps to keep running. |
+| **Cleaner** | Uninstall apps together with their leftover files, and clear caches, old logs, crash reports, temporary files and the Trash. You review everything first; items go to the Trash, and nothing runs until you press Scan. |
 | **Other** | **Keep Awake** stops the screen turning off and the computer sleeping on its own. **Cleaning Mode** switches the keyboard (and optionally the pointer) off for up to five minutes while you wipe them. |
 
 Computers differ in what they report; the monitor says **Not available** rather than guess. macOS has no public interface for temperatures, and many Windows PCs report none without extra drivers.

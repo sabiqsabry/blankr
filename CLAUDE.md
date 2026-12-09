@@ -6,7 +6,7 @@
 |---|---|---|
 | What it is | Text editor with the productivity panel inside | The panel on its own |
 | Editor | Yes | No |
-| Panel: Quick Notes, Clipboard History, System Monitor, Recorder, Other | Yes | Yes |
+| Panel: Quick Notes, Clipboard, Recorder, System Monitor, App Manager, Cleaner, Other | Yes | Yes |
 | Name, icon, app id, version, releases | Its own | Its own |
 | App id | `com.blankr.app` | `com.buddi.app` |
 

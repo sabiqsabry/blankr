@@ -75,9 +75,19 @@ pub enum Tab {
     #[default]
     Notes,
     Clipboard,
-    System,
     Recorder,
+    System,
+    /// "App Manager".
+    Apps,
+    /// "Cleaner".
+    Cleaner,
     Other,
+}
+
+impl Tab {
+    /// Every tab in the order the panel shows them.
+    pub const ALL: [Tab; 7] =
+        [Tab::Notes, Tab::Clipboard, Tab::Recorder, Tab::System, Tab::Apps, Tab::Cleaner, Tab::Other];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +114,13 @@ pub struct Settings {
     pub tab: Tab,
     /// Choices made for the utilities on the "Other" tab, by option key.
     pub tool_choices: BTreeMap<String, u32>,
+    /// App Manager: close an app when its last window closes.
+    pub quit_apps_on_close: bool,
+    /// App Manager: apps that "Quit Apps on Close" leaves alone (bundle ids, or program
+    /// names on Windows). Empty until the user adds some.
+    pub keep_running: Vec<String>,
+    /// App Manager: how the list is ordered (see `blankr_core::apps::Order`).
+    pub apps_order: u32,
 }
 
 /// Password managers are never recorded unless the user removes them from the list.
@@ -149,6 +166,9 @@ impl Default for Settings {
             notes_hotkey: Some(Hotkey::standard("N", 45)),
             tab: Tab::Notes,
             tool_choices: BTreeMap::new(),
+            quit_apps_on_close: false,
+            keep_running: Vec::new(),
+            apps_order: 0,
         }
     }
 }
@@ -177,6 +197,21 @@ mod tests {
         let partial: Settings = serde_json::from_str(r#"{"max_items": 50, "unknown": 1}"#).unwrap();
         assert_eq!(partial.max_items, 50);
         assert_eq!(partial.clipboard_hotkey, s.clipboard_hotkey);
+        assert!(!partial.quit_apps_on_close && partial.keep_running.is_empty() && partial.apps_order == 0);
+    }
+
+    #[test]
+    fn a_saved_tab_still_loads_after_the_tabs_were_reordered() {
+        // Tabs are saved by name, so moving them in the bar changes nothing.
+        for (name, tab) in [("System", Tab::System), ("Recorder", Tab::Recorder), ("Other", Tab::Other)] {
+            let saved: Settings = serde_json::from_str(&format!(r#"{{"tab": "{name}"}}"#)).unwrap();
+            assert_eq!(saved.tab, tab);
+        }
+        for (name, tab) in [("Apps", Tab::Apps), ("Cleaner", Tab::Cleaner)] {
+            let saved: Settings = serde_json::from_str(&format!(r#"{{"tab": "{name}"}}"#)).unwrap();
+            assert_eq!(saved.tab, tab);
+        }
+        assert_eq!(Tab::ALL.len(), 7);
     }
 
     #[test]

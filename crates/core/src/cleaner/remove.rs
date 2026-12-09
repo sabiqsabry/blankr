@@ -1,0 +1,263 @@
+//! Removing, with the policy checked again for every single item.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::safety::{Action, Policy, Refusal};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub path: PathBuf,
+    /// As measured when it was found; only used for the report.
+    pub size: u64,
+    pub action: Action,
+}
+
+/// The one thing this crate cannot do by itself: put an item in the system's Trash.
+/// Deleting what is already in the Trash is done here, with the standard library.
+pub trait Remover {
+    fn trash(&self, path: &Path) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    pub path: PathBuf,
+    pub size: u64,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub done: Vec<Done>,
+    pub failed: Vec<Failure>,
+    /// Items that were no longer there, which is not a failure.
+    pub gone: usize,
+    pub cancelled: bool,
+}
+
+impl Outcome {
+    pub fn trashed_bytes(&self) -> u64 {
+        self.sum(Action::Trash)
+    }
+
+    pub fn deleted_bytes(&self) -> u64 {
+        self.sum(Action::Delete)
+    }
+
+    pub fn count(&self, action: Action) -> usize {
+        self.done.iter().filter(|d| d.action == action).count()
+    }
+
+    fn sum(&self, action: Action) -> u64 {
+        self.done.iter().filter(|d| d.action == action).map(|d| d.size).sum()
+    }
+}
+
+/// Removes every request that passes [`Policy::authorize`] right now. A refused or failed
+/// item never stops the others; `cancel` does (between items).
+pub fn run(policy: &Policy, requests: &[Request], remover: &dyn Remover, cancel: &AtomicBool) -> Outcome {
+    let mut outcome = Outcome::default();
+    for request in requests {
+        if cancel.load(Ordering::Relaxed) {
+            outcome.cancelled = true;
+            break;
+        }
+        let fail = |outcome: &mut Outcome, reason: String| {
+            outcome.failed.push(Failure { path: request.path.clone(), reason });
+        };
+        match policy.authorize(&request.path, request.action) {
+            Ok(()) => {}
+            Err(Refusal::Gone) => {
+                outcome.gone += 1;
+                continue;
+            }
+            Err(refusal) => {
+                fail(&mut outcome, refusal.text().to_owned());
+                continue;
+            }
+        }
+        let result = match request.action {
+            Action::Trash => remover.trash(&request.path),
+            Action::Delete => delete(&request.path),
+        };
+        match result {
+            Ok(()) => {
+                outcome.done.push(Done { path: request.path.clone(), size: request.size, action: request.action })
+            }
+            Err(reason) => fail(&mut outcome, reason),
+        }
+    }
+    outcome
+}
+
+/// Deletes a file, a link (not what it points to) or a folder with everything in it.
+fn delete(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let result = if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    result.map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "macOS or Windows did not allow it.".to_owned(),
+        _ => e.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cleaner::testing::Tree;
+    use std::cell::RefCell;
+
+    /// Moves things into a folder of the test's own instead of the real Trash.
+    struct FakeTrash(PathBuf, RefCell<Vec<PathBuf>>);
+
+    impl Remover for FakeTrash {
+        fn trash(&self, path: &Path) -> Result<(), String> {
+            self.1.borrow_mut().push(path.to_path_buf());
+            fs::create_dir_all(&self.0).map_err(|e| e.to_string())?;
+            fs::rename(path, self.0.join(path.file_name().unwrap())).map_err(|e| e.to_string())
+        }
+    }
+
+    fn setup(name: &str) -> (Tree, Policy, FakeTrash) {
+        let tree = Tree::new(name);
+        let policy = Policy::mac(&tree.home(), Some(&tree.temp()), &["Mine"]).unwrap();
+        let fake = FakeTrash(tree.root().join("fake-trash"), RefCell::new(Vec::new()));
+        (tree, policy, fake)
+    }
+
+    fn request(path: PathBuf, action: Action) -> Request {
+        Request { path, size: 1000, action }
+    }
+
+    #[test]
+    fn moves_allowed_items_and_reports_them() {
+        let (tree, policy, fake) = setup("remove-ok");
+        let cache = tree.home_file("Library/Caches/com.foo.Bar/blob", b"x").parent().unwrap().to_path_buf();
+        let plist = tree.home_file("Library/Preferences/com.foo.Bar.plist", b"x");
+        let outcome = run(
+            &policy,
+            &[request(cache.clone(), Action::Trash), request(plist.clone(), Action::Trash)],
+            &fake,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.done.len(), 2);
+        assert!(outcome.failed.is_empty());
+        assert_eq!(outcome.trashed_bytes(), 2000);
+        assert!(!cache.exists() && !plist.exists());
+    }
+
+    #[test]
+    fn protected_paths_are_refused_at_removal_time_even_when_requested() {
+        let (tree, policy, fake) = setup("remove-refuse");
+        let home = tree.home();
+        let docs = tree.home_file("Documents/thesis.txt", b"precious");
+        let own = tree.home_file("Library/Application Support/Mine/notes.db", b"mine");
+        let apple = tree.home_file("Library/Caches/com.apple.Safari/x", b"x");
+        let requests = [
+            request(home.clone(), Action::Trash),
+            request(home.join("Documents"), Action::Trash),
+            request(docs.clone(), Action::Trash),
+            request(own.parent().unwrap().to_path_buf(), Action::Trash),
+            request(home.join("Library/Application Support"), Action::Trash),
+            request(apple.parent().unwrap().to_path_buf(), Action::Trash),
+            request(home.join("Library/Caches/../Documents"), Action::Trash),
+            request(PathBuf::from("/"), Action::Trash),
+            request(PathBuf::from("/System"), Action::Delete),
+            request(PathBuf::from("/Applications"), Action::Trash),
+        ];
+        let outcome = run(&policy, &requests, &fake, &AtomicBool::new(false));
+        assert!(outcome.done.is_empty());
+        assert_eq!(outcome.failed.len(), requests.len());
+        assert!(fake.1.borrow().is_empty(), "nothing may even reach the Trash mover");
+        assert!(docs.exists() && own.exists() && apple.exists());
+    }
+
+    #[test]
+    fn deleting_is_only_for_the_trash() {
+        let (tree, policy, fake) = setup("remove-delete");
+        let old = tree.home_file(".Trash/old.txt", b"x");
+        let folder = tree.home_file(".Trash/folder/inner.txt", b"x").parent().unwrap().to_path_buf();
+        let cache = tree.home_file("Library/Caches/com.foo.Bar/blob", b"x").parent().unwrap().to_path_buf();
+        let outcome = run(
+            &policy,
+            &[
+                request(old.clone(), Action::Delete),
+                request(folder.clone(), Action::Delete),
+                request(cache.clone(), Action::Delete),
+                request(old.clone(), Action::Delete),
+            ],
+            &fake,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.count(Action::Delete), 2);
+        assert_eq!(outcome.deleted_bytes(), 2000);
+        assert_eq!(outcome.failed.len(), 1, "the cache may not be deleted, only trashed");
+        assert_eq!(outcome.gone, 1, "the second request for the same file finds it gone");
+        assert!(!old.exists() && !folder.exists() && cache.exists());
+    }
+
+    #[test]
+    fn one_failure_does_not_stop_the_rest() {
+        let (tree, policy, fake) = setup("remove-partial");
+        let a = tree.home_file("Library/Caches/com.foo.A/x", b"x").parent().unwrap().to_path_buf();
+        let b = tree.home_file("Library/Caches/com.foo.B/x", b"x").parent().unwrap().to_path_buf();
+        let bad = tree.home().join("Library/Caches/com.apple.X");
+        let outcome = run(
+            &policy,
+            &[request(a, Action::Trash), request(bad, Action::Trash), request(b, Action::Trash)],
+            &fake,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.done.len(), 2);
+        assert_eq!(outcome.failed.len(), 1);
+    }
+
+    #[test]
+    fn cancel_stops_between_items() {
+        let (tree, policy, fake) = setup("remove-cancel");
+        let a = tree.home_file("Library/Caches/com.foo.A/x", b"x").parent().unwrap().to_path_buf();
+        let outcome = run(&policy, &[request(a.clone(), Action::Trash)], &fake, &AtomicBool::new(true));
+        assert!(outcome.cancelled && outcome.done.is_empty() && a.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_link_leaves_its_target() {
+        let (tree, policy, fake) = setup("remove-link");
+        let target = tree.file("outside/keep.txt", b"keep");
+        let link = tree.home().join(".Trash/link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let folder_link = tree.home().join(".Trash/dirlink");
+        std::os::unix::fs::symlink(tree.root().join("outside"), &folder_link).unwrap();
+        let outcome = run(
+            &policy,
+            &[request(link.clone(), Action::Delete), request(folder_link.clone(), Action::Delete)],
+            &fake,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.done.len(), 2, "{:?}", outcome.failed);
+        assert!(target.exists(), "what a link pointed at must survive");
+        assert!(fs::symlink_metadata(&link).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_in_link_is_caught_by_the_last_check() {
+        // The folder is a link by the time of removal: the item is gone from the allowed
+        // place, and the real folder behind the link is not touched.
+        let (tree, policy, fake) = setup("remove-swap");
+        let victim = tree.file("elsewhere/Caches/com.foo.A/x", b"keep");
+        let cache_root = tree.home().join("Library/Caches");
+        std::os::unix::fs::symlink(tree.root().join("elsewhere/Caches"), &cache_root).unwrap();
+        let outcome =
+            run(&policy, &[request(cache_root.join("com.foo.A"), Action::Trash)], &fake, &AtomicBool::new(false));
+        assert_eq!(outcome.failed.len(), 1);
+        assert!(victim.exists());
+    }
+}

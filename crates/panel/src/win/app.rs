@@ -23,7 +23,9 @@ use blankr_ui::win::{
 };
 use blankr_ui::{keys, messages, product, save_look, saved_look};
 
+use super::apps::AppsView;
 use super::area::Picker;
+use super::cleaner::CleanerView;
 use super::clipboard::Monitor;
 use super::dismiss;
 use super::history::HistoryView;
@@ -38,6 +40,7 @@ use super::system;
 use super::tools;
 use super::tray;
 use super::window::PanelWindow;
+use crate::dismissal::{self, Closed, Event as Outside, Guard, Toggle};
 
 const HOUSEKEEPING_SECONDS: f64 = 3600.0;
 /// Programs often set several formats one after another.
@@ -57,21 +60,34 @@ const METER_TICK: f64 = 0.05;
 pub enum Page {
     Notes,
     Clipboard,
-    System,
     Recorder,
+    System,
+    Apps,
+    Cleaner,
     Other,
     Settings,
 }
 
-const PAGES: [Page; 6] = [Page::Notes, Page::Clipboard, Page::System, Page::Recorder, Page::Other, Page::Settings];
+const PAGES: [Page; 8] = [
+    Page::Notes,
+    Page::Clipboard,
+    Page::Recorder,
+    Page::System,
+    Page::Apps,
+    Page::Cleaner,
+    Page::Other,
+    Page::Settings,
+];
 
 impl Page {
     fn of(tab: Tab) -> Page {
         match tab {
             Tab::Notes => Page::Notes,
             Tab::Clipboard => Page::Clipboard,
-            Tab::System => Page::System,
             Tab::Recorder => Page::Recorder,
+            Tab::System => Page::System,
+            Tab::Apps => Page::Apps,
+            Tab::Cleaner => Page::Cleaner,
             Tab::Other => Page::Other,
         }
     }
@@ -81,8 +97,10 @@ impl Page {
         match self {
             Page::Notes => Some(Tab::Notes),
             Page::Clipboard => Some(Tab::Clipboard),
-            Page::System => Some(Tab::System),
             Page::Recorder => Some(Tab::Recorder),
+            Page::System => Some(Tab::System),
+            Page::Apps => Some(Tab::Apps),
+            Page::Cleaner => Some(Tab::Cleaner),
             Page::Other => Some(Tab::Other),
             Page::Settings => None,
         }
@@ -113,6 +131,8 @@ pub struct Ui {
     pub history: HistoryView,
     pub system: MonitorView,
     pub recorder: RecorderView,
+    pub apps: AppsView,
+    pub cleaner: CleanerView,
     pub other: OtherView,
     pub settings: SettingsView,
 }
@@ -122,8 +142,10 @@ impl Ui {
         match page {
             Page::Notes => self.notes.view.hwnd,
             Page::Clipboard => self.history.view.hwnd,
-            Page::System => self.system.page.view.hwnd,
             Page::Recorder => self.recorder.page.view.hwnd,
+            Page::System => self.system.page.view.hwnd,
+            Page::Apps => self.apps.page.view.hwnd,
+            Page::Cleaner => self.cleaner.page.view.hwnd,
             Page::Other => self.other.page.view.hwnd,
             Page::Settings => self.settings.page.view.hwnd,
         }
@@ -140,6 +162,8 @@ impl Ui {
         self.history.layout(scale);
         self.system.layout(scale);
         self.recorder.page.layout();
+        self.apps.layout(scale);
+        self.cleaner.layout(scale);
         self.other.page.layout();
         self.settings.page.layout();
     }
@@ -166,6 +190,8 @@ pub struct App {
     ignore_next: Cell<bool>,
     /// A file chooser is open, so the panel's keyboard commands are off.
     modal: Cell<bool>,
+    /// When the panel may close by itself: see `dismissal`.
+    guard: Cell<Guard>,
     tools: Vec<Box<dyn Tool>>,
     /// Why a utility could not be switched on, until it is tried again.
     tool_notes: RefCell<Vec<(Id, Note)>>,
@@ -178,7 +204,7 @@ pub struct App {
     /// Moves the level display, only while it can be seen.
     meter_timer: Cell<Option<usize>>,
     /// What the tray icon shows, so it is only told of changes.
-    tray_shown: RefCell<(String, tray::Mark)>,
+    tray_shown: RefCell<(String, tray::Mark, bool)>,
 }
 
 fn capture_folders() -> Folders {
@@ -256,6 +282,7 @@ impl App {
             recording: Cell::new(None),
             ignore_next: Cell::new(false),
             modal: Cell::new(false),
+            guard: Cell::new(Guard::new()),
             tools: tools::all(),
             tool_notes: RefCell::default(),
             capture: RefCell::default(),
@@ -264,7 +291,7 @@ impl App {
             indicator: RefCell::default(),
             capture_timer: Cell::new(None),
             meter_timer: Cell::new(None),
-            tray_shown: RefCell::new((String::new(), tray::Mark::App)),
+            tray_shown: RefCell::new((String::new(), tray::Mark::App, false)),
         })
     }
 
@@ -407,9 +434,9 @@ impl App {
             }
             // A mouse button, heard of only while the panel is open.
             WM_INPUT => {
-                if !self.modal.get() && dismiss::clicked_elsewhere_in_tray(lparam, tray::position(self.hub)) {
+                if dismiss::clicked_elsewhere(lparam, tray::position(self.hub)) {
                     after(0.0, || {
-                        super::with(App::hide);
+                        super::with(|app| app.leave_if(Outside::Click { own_icon: false }));
                     });
                 }
                 // Windows tidies up after this message.
@@ -493,6 +520,8 @@ impl App {
         let theme_changed = use_look(look);
         let Some(ui) = self.ui.get() else { return };
         ui.window.theme_changed();
+        ui.apps.refresh_appearance(ui.window.scale());
+        ui.cleaner.refresh_appearance(ui.window.scale());
         if theme_changed {
             ui.notes.apply_colors();
             ui.history.apply_colors();
@@ -511,6 +540,8 @@ impl App {
     fn apply_appearance(&self) {
         self.show_look(self.look());
         self.reload_colors();
+        // The taskbar may have turned light or dark too.
+        self.update_tray();
     }
 
     fn housekeeping(&self) {
@@ -623,8 +654,36 @@ impl App {
         }
     }
 
+    /// Runs `change` on the dismissal rules.
+    fn guarded<R>(&self, change: impl FnOnce(&mut Guard) -> R) -> R {
+        let mut guard = self.guard.get();
+        let result = change(&mut guard);
+        self.guard.set(guard);
+        result
+    }
+
+    /// Another window came to the front (or a click landed elsewhere): the panel closes
+    /// unless it is this program's own window.
+    pub fn program_activated(&self, own_program: bool) {
+        self.leave_if(Outside::Activated { own_program });
+    }
+
+    /// Closes the open panel if `event` calls for it. Only hides: whatever is running
+    /// (recording, clipboard watching, utilities) carries on.
+    fn leave_if(&self, event: Outside) {
+        if !self.ui.get().is_some_and(|ui| ui.window.visible()) {
+            return;
+        }
+        if self.guard.get().should_dismiss(event, dismissal::now()) {
+            self.close(Closed::Left);
+        }
+    }
+
+    /// A file chooser or alert of the panel's is open (or has closed): the panel does
+    /// not close because the active window changes meanwhile.
     pub fn set_modal(&self, modal: bool) {
         self.modal.set(modal);
+        self.guarded(|g| if modal { g.modal_began() } else { g.modal_ended(dismissal::now()) });
         if !modal && let Some(ui) = self.ui.get() {
             ui.window.take_keyboard();
         }
@@ -1122,8 +1181,8 @@ impl App {
 
     fn hotkey(&self, id: i32) {
         let page = if id == SHOW_CLIPBOARD_HOTKEY { Page::Clipboard } else { Page::Notes };
-        // A panel that is open but not being typed in is brought into use, not closed.
-        if self.ui.get().is_some_and(|ui| ui.window.visible() && ui.window.has_keyboard()) && self.page.get() == page {
+        // The same shortcut closes the panel; another tab's shortcut switches to it.
+        if self.ui.get().is_some_and(|ui| ui.window.visible()) && self.page.get() == page {
             self.hide();
         } else {
             self.show(page);
@@ -1185,7 +1244,8 @@ impl App {
     }
 
     fn update_tray(&self) {
-        let now = (self.tray_tip(), self.tray_mark());
+        // The mark's colour follows the taskbar's light or dark setting, read each time.
+        let now = (self.tray_tip(), self.tray_mark(), tray::taskbar_light());
         if *self.tray_shown.borrow() != now {
             tray::update(self.hub, &now.0, now.1);
             *self.tray_shown.borrow_mut() = now;
@@ -1216,13 +1276,21 @@ impl App {
         }
     }
 
+    /// A click on the tray icon. Clicking it while the panel is open first takes the
+    /// foreground from the panel, which closes it; this click must then not open it
+    /// again, so a press just after the panel closed that way is ignored.
     fn tray_clicked(&self) {
-        if self.ui.get().is_some_and(|ui| ui.window.visible()) {
-            self.hide();
-        } else if self.capture.borrow().busy() {
-            self.show(Page::Recorder);
-        } else {
-            self.show(self.page.get());
+        let open = self.ui.get().is_some_and(|ui| ui.window.visible());
+        match self.guard.get().toggle(open, true, dismissal::now()) {
+            Toggle::Hide => self.hide(),
+            Toggle::Ignore => {}
+            Toggle::Show => {
+                if self.capture.borrow().busy() {
+                    self.show(Page::Recorder);
+                } else {
+                    self.show(self.page.get());
+                }
+            }
         }
     }
 
@@ -1295,6 +1363,8 @@ impl App {
                 history: HistoryView::new(parent),
                 system: MonitorView::new(parent),
                 recorder: RecorderView::new(parent),
+                apps: AppsView::new(parent),
+                cleaner: CleanerView::new(parent),
                 other: OtherView::new(parent),
                 settings: SettingsView::new(parent),
                 window,
@@ -1312,8 +1382,10 @@ impl App {
         let page = match tab {
             "notes" => Page::Notes,
             "clipboard" => Page::Clipboard,
-            "system" => Page::System,
             "recorder" => Page::Recorder,
+            "system" => Page::System,
+            "apps" => Page::Apps,
+            "cleaner" => Page::Cleaner,
             "other" => Page::Other,
             "settings" => Page::Settings,
             _ => self.page.get(),
@@ -1335,6 +1407,7 @@ impl App {
         if filming {
             recorder::hide_from_capture(true);
         }
+        self.guarded(|g| g.shown(dismissal::now()));
         ui.window.show();
         dismiss::watch(self.hub, true);
         self.load_page(page, !was_visible);
@@ -1364,6 +1437,13 @@ impl App {
             {
                 ui.system.stop();
             }
+            if let Some(ui) = self.ui.get() {
+                match previous {
+                    Page::Apps => ui.apps.on_hide(),
+                    Page::Cleaner => ui.cleaner.on_hide(),
+                    _ => {}
+                }
+            }
         }
         if let Some(tab) = page.tab() {
             self.change_settings(|s| s.tab = tab);
@@ -1387,8 +1467,10 @@ impl App {
                 ui.history.refresh(self);
                 ui.history.focus();
             }
-            Page::System => ui.system.start(),
             Page::Recorder => self.refresh_recorder(),
+            Page::System => ui.system.start(),
+            Page::Apps => ui.apps.on_show(self, ui.window.scale()),
+            Page::Cleaner => ui.cleaner.on_show(self, ui.window.scale()),
             Page::Other => ui.other.rebuild(self, ui.window.scale()),
             Page::Settings => ui.settings.rebuild(self, ui.window.scale()),
         }
@@ -1417,25 +1499,36 @@ impl App {
         self.ui().notes.create(&self.notes);
     }
 
+    /// Closes the panel on request (Esc, its icon or shortcut, or to step aside).
     pub fn hide(&self) {
+        self.close(Closed::Asked);
+    }
+
+    /// Takes the panel off the screen. This is all it does: the panel's own timers stop
+    /// because nobody can see them, but nothing the user started (recording, clipboard
+    /// watching, utilities, hotkeys) is touched.
+    fn close(&self, how: Closed) {
         let Some(ui) = self.ui.get() else { return };
         if !ui.window.visible() {
             return;
         }
+        self.guarded(|g| g.hidden(dismissal::now(), how));
         self.stop_recording();
         ui.notes.flush(&self.notes);
         ui.window.hide();
         self.update_meter();
         dismiss::watch(self.hub, false);
         ui.system.stop();
+        ui.apps.on_hide();
+        ui.cleaner.on_hide();
         // A day's backup, taken while nobody is typing.
         let _ = self.notes.back_up_if_due();
         // The list is reloaded next time; no need to keep copies of it in memory.
         ui.history.release();
     }
 
-    /// The panel stays open when you switch to something else (only another icon by the
-    /// clock closes it); what you typed is written out straight away.
+    /// The panel lost the keyboard (a dialog opened, or the user went elsewhere and the
+    /// panel is about to close): what was typed is written out straight away.
     pub fn resigned_key(&self) {
         self.stop_recording();
         self.flush();
@@ -1549,7 +1642,7 @@ impl App {
                             self.choose(id, Choice::Standard);
                         }
                     }
-                    Page::System | Page::Recorder | Page::Other | Page::Settings => {}
+                    Page::Recorder | Page::System | Page::Apps | Page::Cleaner | Page::Other | Page::Settings => {}
                 }
                 return true;
             }

@@ -18,7 +18,7 @@ pub use blankr_core::theme::blend;
 pub use draw::{Align, Canvas, Encoding, Font, Image, convert_image, icon_font, text_height, text_width};
 pub use glass::{
     GlassSupport, Layer, apply_glass, glass_support, ink, is_appearance_change, is_glass, keep_active, set_layer,
-    system_dark, use_look, window_fill,
+    system_dark, taskbar_light, use_look, window_fill,
 };
 pub use ipc::{companion_running, listen, observe, post, quit_programs, running, wait_until};
 pub use prefs::Prefs;

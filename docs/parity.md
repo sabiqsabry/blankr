@@ -28,9 +28,10 @@ Status of each feature. Update this when something is verified.
 
 | Feature | Unit | Mac | Win CI | Hands-on still needed |
 |---|---|---|---|---|
-| Panel stays open when you switch windows; closes from its icon | | partly | clicks on itself and the desktop leave it open | Switching windows on both |
-| Panel closes when another menu bar or tray item is used | ✓ (rules) | | clock click | Other menu bar and tray icons, both |
-| Five icon tabs with tooltips and an active mark | | ✓ | ✓ | |
+| Panel closes from its icon (toggle), Esc and Cmd-W | ✓ (rules) | partly | partly | Icon toggle on both |
+| Panel closes on a click elsewhere, another menu bar or tray item, or switching program (Cmd-Tab, Spaces); only hides, everything keeps running | ✓ (rules) | | | Clicks, Cmd-Tab, Spaces, full-screen apps, two screens, both systems |
+| Panel stays while a file chooser, menu or alert of its own is open | ✓ (rules) | | | Add-app chooser, context menus, both |
+| Seven icon tabs with tooltips and an active mark | | ✓ | ✓ | |
 | System Monitor: processor, memory, storage, network, battery, graphics, temperature | ✓ (reads the computer) | ✓ (M2 only) | ✓ (virtual machine: no battery or temperature) | A Windows laptop; an Intel Mac |
 | System Monitor reads only while its tab is shown | | ✓ | ✓ | |
 | Theme: System, Light or Dark, in the editor and the panel, kept in step | ✓ | ✓ (forced in the test copy) | ✓ | Changing the real Mac setting |

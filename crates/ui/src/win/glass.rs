@@ -101,6 +101,12 @@ pub fn system_dark() -> bool {
     personal_setting(w!("AppsUseLightTheme")) == Some(false)
 }
 
+/// Whether the taskbar (and so the tray) is light. It has a setting of its own,
+/// `SystemUsesLightTheme`, which older versions of Windows don't write: those are dark.
+pub fn taskbar_light() -> bool {
+    personal_setting(w!("SystemUsesLightTheme")) == Some(true)
+}
+
 /// Whether a message says the light or dark choice, transparency or high contrast
 /// changed.
 pub fn is_appearance_change(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {

@@ -58,7 +58,7 @@ fn dot_icon((red, green, blue): (u32, u32, u32)) -> HICON {
         };
         let mut pixels = std::ptr::null_mut();
         let Ok(color) = CreateDIBSection(None, &format, DIB_RGB_COLORS, &mut pixels, None, 0) else {
-            return app_icon();
+            return load_icon();
         };
         let middle = f64::from(side) / 2.0;
         for y in 0..side {
@@ -76,7 +76,7 @@ fn dot_icon((red, green, blue): (u32, u32, u32)) -> HICON {
         let icon = CreateIconIndirect(&parts);
         let _ = DeleteObject(mask.into());
         let _ = DeleteObject(color.into());
-        icon.unwrap_or_else(|_| app_icon())
+        icon.unwrap_or_else(|_| load_icon())
     }
 }
 
@@ -86,21 +86,67 @@ fn icon(mark: Mark) -> HICON {
         static PAUSED: OnceCell<isize> = const { OnceCell::new() };
     }
     let (kept, color) = match mark {
-        Mark::App => return app_icon(),
+        Mark::App => return app_icon(taskbar_light()),
         Mark::Recording => (&RECORDING, (0xE5, 0x48, 0x4D)),
         Mark::Paused => (&PAUSED, (0xE8, 0x87, 0x1E)),
     };
     HICON(kept.with(|icon| *icon.get_or_init(|| dot_icon(color).0 as isize)) as *mut _)
 }
 
-/// The application's own icon, at the size the tray wants.
-fn app_icon() -> HICON {
+/// The product's mark in one colour that stands out on the taskbar: white on a dark one,
+/// dark on a light one. Both are made from the shapes in `blankr_core::mark`, so they
+/// are the same for every size and need no pictures of their own.
+fn app_icon(light_taskbar: bool) -> HICON {
     thread_local! {
-        static ICON: OnceCell<isize> = const { OnceCell::new() };
+        static ICONS: [OnceCell<isize>; 2] = const { [OnceCell::new(), OnceCell::new()] };
     }
-    HICON(ICON.with(|icon| *icon.get_or_init(|| load_icon().0 as isize)) as *mut _)
+    let made =
+        ICONS.with(|icons| *icons[usize::from(light_taskbar)].get_or_init(|| mark_icon(light_taskbar).0 as isize));
+    HICON(made as *mut _)
 }
 
+/// Which taskbar variant the icon is in. The tray is refreshed when this changes.
+pub fn taskbar_light() -> bool {
+    blankr_ui::win::taskbar_light()
+}
+
+fn mark_icon(light_taskbar: bool) -> HICON {
+    // SAFETY: the bitmap is as large as the loop writes; both bitmaps are copied into
+    // the icon and deleted here.
+    unsafe {
+        let side = GetSystemMetrics(SM_CXSMICON).max(16);
+        let coverage = blankr_ui::product().mark.coverage(side as usize, 0.9);
+        let (red, green, blue) = blankr_core::mark::tray_ink(light_taskbar);
+        let format = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = std::ptr::null_mut();
+        let Ok(color) = CreateDIBSection(None, &format, DIB_RGB_COLORS, &mut pixels, None, 0) else {
+            return load_icon();
+        };
+        for (at, &alpha) in coverage.iter().enumerate() {
+            let pixel = (u32::from(alpha) << 24) | (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+            pixels.cast::<u32>().add(at).write(pixel);
+        }
+        let mask = CreateBitmap(side, side, 1, 1, None);
+        let parts = ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: color, ..Default::default() };
+        let icon = CreateIconIndirect(&parts);
+        let _ = DeleteObject(mask.into());
+        let _ = DeleteObject(color.into());
+        icon.unwrap_or_else(|_| load_icon())
+    }
+}
+
+/// The application's own full-colour icon: the fallback if drawing the mark fails.
 fn load_icon() -> HICON {
     // SAFETY: loading an icon that lives as long as the program.
     unsafe {
