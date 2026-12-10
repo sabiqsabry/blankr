@@ -118,6 +118,7 @@ public static class Native {
         int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr window);
     [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -742,6 +743,9 @@ try {
             $field = [System.Windows.Forms.TextBox]::new()
             $field.SetBounds(10, 50, 280, 24)
             $target.Controls.AddRange(@($other, $field))
+            $script:keysSeen = [System.Collections.Generic.List[string]]::new()
+            $field.add_KeyDown({ param($from, $key) $script:keysSeen.Add("second:$($key.KeyData)") })
+            $other.add_KeyDown({ param($from, $key) $script:keysSeen.Add("first:$($key.KeyData)") })
             $target.Show()
             Set-Clipboard "pasted by the smoke test"
             Check (Wait-For { (Query "clipboard.db" "select count(*) from items") -eq "4" }) "the text to paste is recorded"
@@ -760,6 +764,10 @@ try {
             [Native]::Click([int](($list.Area.Left + $list.Area.Right) / 2), [int]($list.Area.Top + 62 * $s)) | Out-Null
             Check (Wait-For { $field.Text -eq "pasted by the smoke test" } 6) `
                 "a click on an entry pastes it into the field that had the cursor (got '$($field.Text)')"
+            if ($field.Text -ne "pasted by the smoke test") {
+                Note ("paste: keys seen [$($script:keysSeen -join '; ')], clipboard text '$([System.Windows.Forms.Clipboard]::GetText())', " +
+                    "field focused $($field.Focused), target in front $([Native]::GetForegroundWindow() -eq $target.Handle)")
+            }
             Check ($other.Text -eq "") "and nowhere else"
             Check (-not [Native]::IsWindowVisible($window)) "the panel is gone after pasting"
         } finally {
