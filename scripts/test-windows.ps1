@@ -731,6 +731,45 @@ try {
     } catch { Stopped "Clipboard History" $_ }
 
     try {
+        Write-Host "Pasting from Clipboard History"
+        # A window of the test's own with the cursor in the second of two fields.
+        $target = [System.Windows.Forms.Form]::new()
+        try {
+            $target.StartPosition = "Manual"
+            $target.Bounds = [System.Drawing.Rectangle]::new(0, 0, 320, 160)
+            $other = [System.Windows.Forms.TextBox]::new()
+            $other.SetBounds(10, 10, 280, 24)
+            $field = [System.Windows.Forms.TextBox]::new()
+            $field.SetBounds(10, 50, 280, 24)
+            $target.Controls.AddRange(@($other, $field))
+            $target.Show()
+            Set-Clipboard "pasted by the smoke test"
+            Check (Wait-For { (Query "clipboard.db" "select count(*) from items") -eq "4" }) "the text to paste is recorded"
+            Set-Clipboard "something else"
+            Check (Wait-For { (Query "clipboard.db" "select count(*) from items") -eq "5" }) "and something after it"
+
+            Panel-Send "testKey" "27,0"
+            [Native]::SetForegroundWindow($target.Handle) | Out-Null
+            $field.Focus() | Out-Null
+            Rest 0.5
+            Panel-Send "showPanel" "clipboard"
+            $list = Parts $window | Where-Object { $_.Class -eq "ListBox" } | Select-Object -First 1
+            Raise $window
+            # The second row: the text to paste.
+            $s = Scale $window
+            [Native]::Click([int](($list.Area.Left + $list.Area.Right) / 2), [int]($list.Area.Top + 62 * $s)) | Out-Null
+            Check (Wait-For { $field.Text -eq "pasted by the smoke test" } 6) `
+                "a click on an entry pastes it into the field that had the cursor (got '$($field.Text)')"
+            Check ($other.Text -eq "") "and nowhere else"
+            Check (-not [Native]::IsWindowVisible($window)) "the panel is gone after pasting"
+        } finally {
+            Lower $window
+            $target.Close()
+            $target.Dispose()
+        }
+    } catch { Stopped "Pasting from Clipboard History" $_ }
+
+    try {
         Write-Host "Keep Awake and Cleaning Mode"
         Panel-Send "showPanel" "other"
         Panel-Send "testTool" "awake"

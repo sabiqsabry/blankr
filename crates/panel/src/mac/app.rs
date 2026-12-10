@@ -3,7 +3,6 @@
 use std::cell::{Cell, OnceCell, Ref, RefCell};
 
 use blankr_core::VERSION;
-use blankr_core::permissions::Status;
 #[cfg(feature = "test-hooks")]
 use blankr_core::theme::Appearance;
 use blankr_core::theme::{Look, glass};
@@ -14,10 +13,10 @@ use blankr_recorder::{Area, Display, Event, format_elapsed};
 use blankr_store::privacy::{self, TextRules};
 use blankr_store::{Clipboard, Hotkey, Notes, Settings, Tab, now};
 use blankr_ui::mac::{
-    Prefs, after, bundle_id, colored_symbol, data_directory, mark_image, mtm, ns, observe, observe_system, post, rect,
-    timer, use_appearance, user_directory,
+    Prefs, after, app_id, colored_symbol, data_directory, mark_image, mtm, ns, observe, observe_system, post, rect,
+    running_programs, timer, use_appearance, user_directory,
 };
-use blankr_ui::{keys, messages, product, save_look, saved_look};
+use blankr_ui::{PANEL_SUFFIX, keys, messages, product, save_look, saved_look};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
@@ -40,6 +39,7 @@ use super::hotkeys::Hotkeys;
 use super::monitor::SystemView;
 use super::notes::NotesView;
 use super::other::OtherView;
+use super::paste;
 use super::pasteboard::Monitor;
 use super::permissions::Accessibility;
 use super::recorder::{self, RecorderView};
@@ -121,6 +121,36 @@ pub enum Choice {
     PastePlain,
 }
 
+/// Why a pick could only be copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteProblem {
+    /// The Accessibility permission is missing.
+    Permission,
+    /// There is no other app to paste into.
+    NoTarget,
+    Failed(paste::Failure),
+}
+
+impl PasteProblem {
+    /// What to tell the person, in plain words.
+    pub fn explain(&self) -> String {
+        match self {
+            PasteProblem::Permission => Accessibility::explain(
+                "Copied, but not pasted: pasting needs the Accessibility permission. Press \u{2318}V for now.",
+            ),
+            PasteProblem::NoTarget => {
+                "Copied, but there was no app to paste into. Click where you want it and press \u{2318}V.".to_owned()
+            }
+            PasteProblem::Failed(paste::Failure::NoFocus(app)) => format!(
+                "Copied, but not pasted: {app} did not come back to the front. Click there and press \u{2318}V."
+            ),
+            PasteProblem::Failed(paste::Failure::NoKeys) => {
+                "Copied, but macOS would not press the keys. Press \u{2318}V yourself.".to_owned()
+            }
+        }
+    }
+}
+
 /// The panel and its pages, built the first time it is opened.
 pub struct Ui {
     pub window: PanelWindow,
@@ -148,6 +178,8 @@ pub struct App {
     ui: OnceCell<Ui>,
     page: Cell<Page>,
     monitor: Monitor,
+    /// Why the last pick was copied but not pasted, shown on the Clipboard tab.
+    paste_problem: RefCell<Option<PasteProblem>>,
     polling: RefCell<Option<Retained<NSTimer>>>,
     hotkeys: Hotkeys,
     /// Shortcuts another program already holds.
@@ -181,9 +213,22 @@ fn requested_tab() -> Option<String> {
     Some(arguments.get(at + 1).cloned().unwrap_or_default())
 }
 
+/// Whether a panel that started before this one is running. (The editor shares the
+/// identifier, and a panel from 2.2.0 or earlier has the longer one.)
 fn another_instance() -> bool {
-    let id = ns(&bundle_id());
-    NSRunningApplication::runningApplicationsWithBundleIdentifier(&id).count() > 1
+    let app = app_id();
+    let Some(program) = std::env::current_exe().ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+    else {
+        return false;
+    };
+    let me = NSRunningApplication::currentApplication();
+    let started = |a: &NSRunningApplication| a.launchDate().map(|d| d.timeIntervalSinceReferenceDate());
+    let mine = (started(&me).unwrap_or(f64::MAX), std::process::id() as i32);
+    // Two started together must not both give way: the later one does.
+    running_programs(&[&app, &format!("{app}{PANEL_SUFFIX}")], &program)
+        .iter()
+        .filter(|other| other.processIdentifier() != mine.1)
+        .any(|other| (started(other).unwrap_or(0.0), other.processIdentifier()) < mine)
 }
 
 /// The product's mark as a template image: macOS tints it for the menu bar behind it (light,
@@ -268,6 +313,7 @@ impl App {
             ui: OnceCell::new(),
             page: Cell::new(page),
             monitor: Monitor::new(),
+            paste_problem: RefCell::new(None),
             polling: RefCell::new(None),
             hotkeys: Hotkeys::default(),
             taken: RefCell::new(Vec::new()),
@@ -686,26 +732,64 @@ impl App {
             Ok(contents) if !contents.is_empty() => contents,
             _ => return,
         };
-        self.monitor.write(&contents, choice == Choice::PastePlain);
+        if !self.monitor.write(&contents, choice == Choice::PastePlain) {
+            // Nothing was copied, so there is nothing to paste.
+            return system::beep();
+        }
         let _ = self.history.borrow().touch(id, now());
-        self.refresh_history();
+        self.paste_problem.take();
         let paste = match choice {
             Choice::Standard => self.settings().paste_automatically,
             Choice::Copy => false,
             Choice::Paste | Choice::PastePlain => true,
         };
-        let pasting = paste && Accessibility::request_once() == Status::Granted;
-        if let Some(ui) = self.ui.get() {
-            ui.history.say(if pasting { "Pasted" } else { "Copied" });
-            if pasting {
-                // The panel stays open; the app you were in takes the keyboard back.
-                ui.window.give_back_keyboard();
+        if !paste {
+            self.refresh_history();
+            if let Some(ui) = self.ui.get() {
+                ui.history.say("Copied");
             }
+            return;
         }
-        if pasting {
-            // Once that app has the keyboard again.
-            after(0.15, system::paste);
+        // A missing permission or app is said while the panel is still there to say it.
+        let target = paste::target();
+        if !paste::allowed(false) {
+            self.show_paste_problem(PasteProblem::Permission);
+            // macOS's own question, the first time only.
+            paste::allowed(true);
+            return;
         }
+        let Some(target) = target else { return self.show_paste_problem(PasteProblem::NoTarget) };
+        self.close(Closed::Pasting);
+        paste::send(target, |result| {
+            if let Err(failure) = result {
+                super::with(|app| {
+                    app.show(Page::Clipboard);
+                    app.show_paste_problem(PasteProblem::Failed(failure));
+                });
+            }
+        });
+    }
+
+    fn show_paste_problem(&self, problem: PasteProblem) {
+        system::beep();
+        *self.paste_problem.borrow_mut() = Some(problem);
+        self.refresh_history();
+    }
+
+    /// What the Clipboard tab should be saying about the last pick, if anything.
+    pub fn paste_problem(&self) -> Option<PasteProblem> {
+        let problem = self.paste_problem.borrow().clone();
+        // Nothing left to say once the permission has been given.
+        if problem == Some(PasteProblem::Permission) && paste::allowed(false) {
+            self.paste_problem.take();
+            return None;
+        }
+        problem
+    }
+
+    pub fn dismiss_paste_problem(&self) {
+        self.paste_problem.take();
+        self.refresh_history();
     }
 
     pub fn delete_item(&self, id: i64) {
@@ -1334,6 +1418,9 @@ impl App {
     }
 
     pub fn show(&self, page: Page) {
+        // Whoever is in front now is where a pick should go.
+        paste::remember();
+        paste::cancel();
         let anchor = self.status_frame();
         let ui = self.ui();
         let was_visible = ui.window.visible();
@@ -1435,12 +1522,21 @@ impl App {
         self.guarded(|g| g.hidden(dismissal::now(), how));
         self.stop_recording();
         self.watcher.stop();
+        // Why a paste failed is old news next time; a missing permission is not.
+        if self.paste_problem.borrow().as_ref().is_some_and(|p| *p != PasteProblem::Permission) {
+            self.paste_problem.take();
+        }
         // Nothing is read while nobody can see it.
         ui.system.stop();
         ui.apps.on_hide();
         ui.cleaner.on_hide();
         ui.notes.flush(&self.notes);
-        ui.window.hide();
+        // Without the fade when a paste is waiting for the keyboard.
+        if how == Closed::Pasting {
+            ui.window.hide_at_once();
+        } else {
+            ui.window.hide();
+        }
         self.update_meter();
         // A day's backup, taken while nobody is typing.
         let _ = self.notes.back_up_if_due();

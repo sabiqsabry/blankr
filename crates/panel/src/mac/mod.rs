@@ -7,9 +7,11 @@ mod cleaner;
 mod dismiss;
 mod history;
 mod hotkeys;
+mod login;
 mod monitor;
 mod notes;
 mod other;
+mod paste;
 mod pasteboard;
 mod permissions;
 mod recorder;
@@ -170,6 +172,7 @@ define_class!(
         // Another program came to the front: the panel closes, unless it is this program.
         #[unsafe(method(blankrProgramActivated:))]
         fn program_activated(&self, _notification: &NSNotification) {
+            paste::remember();
             let own = NSRunningApplication::currentApplication().processIdentifier();
             let front = NSWorkspace::sharedWorkspace().frontmostApplication();
             let own_program = front.is_some_and(|app| app.processIdentifier() == own);
@@ -257,6 +260,8 @@ fn install_key_monitor() {
     // Installed for the life of the program.
     std::mem::forget(monitor);
 }
+
+pub use login::helper_main as login_helper;
 
 pub fn run() {
     let mtm = MainThreadMarker::new().expect("main thread");

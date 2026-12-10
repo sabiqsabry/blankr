@@ -1,16 +1,13 @@
-//! Things the helper asks Windows for: starting with Windows, pasting into other
-//! programs, finding out what a program is called, and opening the editor or Settings.
+//! Things the helper asks Windows for: starting with Windows, finding out what a program
+//! is called, and opening the editor or Settings. Pasting is in `paste.rs`.
 
-use std::cell::Cell;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
 use blankr_ui::product;
 
-use super::permissions::Blocked;
-use blankr_ui::win::windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-use blankr_ui::win::windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use blankr_ui::win::windows::Win32::Foundation::{CloseHandle, HWND};
 use blankr_ui::win::windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -19,17 +16,9 @@ use blankr_ui::win::windows::Win32::System::Registry::{
     RegSetKeyValueW,
 };
 use blankr_ui::win::windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use blankr_ui::win::windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-use blankr_ui::win::windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
-};
-use blankr_ui::win::windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
-    SetForegroundWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-};
+use blankr_ui::win::windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use blankr_ui::win::windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use blankr_ui::win::{beep, from_wide, shell_open, test_directory, wide};
 
@@ -174,145 +163,6 @@ pub fn open_microphone_settings() {
 
 pub fn open_startup_settings() {
     shell_open("ms-settings:startupapps");
-}
-
-// The program in front
-
-thread_local! {
-    static LAST: Cell<isize> = const { Cell::new(0) };
-}
-
-/// The taskbar and its flyouts, which come forward when the tray icon is used.
-fn is_taskbar(window: HWND) -> bool {
-    let mut class = [0u16; 64];
-    // SAFETY: a buffer of the length passed.
-    let length = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
-    matches!(
-        from_wide(&class[..length]).as_str(),
-        "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "NotifyIconOverflowWindow"
-            | "TopLevelWindowForOverflowXamlIsland"
-            | "#32768"
-    )
-}
-
-fn remember(window: HWND) {
-    if !window.is_invalid() && !is_taskbar(window) {
-        // SAFETY: a query.
-        let mut process = 0;
-        unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
-        if process != std::process::id() {
-            LAST.with(|l| l.set(window.0 as isize));
-        }
-    }
-}
-
-unsafe extern "system" fn foreground_changed(
-    _hook: HWINEVENTHOOK,
-    _event: u32,
-    window: HWND,
-    _object: i32,
-    _child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    remember(window);
-}
-
-/// Keeps track of the program you were using, so a paste can return to it.
-pub fn follow_foreground() {
-    // SAFETY: a callback delivered to this thread's message loop, kept for its life.
-    unsafe {
-        remember(GetForegroundWindow());
-        SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(foreground_changed),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-    }
-}
-
-// Pasting
-
-/// Windows doesn't let an ordinary program press keys in one run as administrator.
-fn is_elevated(window: HWND) -> bool {
-    // SAFETY: queries on the window's process; handles are closed again.
-    unsafe {
-        let mut process = 0;
-        GetWindowThreadProcessId(window, Some(&mut process));
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) else { return true };
-        let mut token = HANDLE::default();
-        let opened = OpenProcessToken(handle, TOKEN_QUERY, &mut token);
-        let _ = CloseHandle(handle);
-        if opened.is_err() {
-            return true;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut size = 0;
-        let read = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(std::ptr::from_mut(&mut elevation).cast()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        );
-        let _ = CloseHandle(token);
-        read.is_ok() && elevation.TokenIsElevated != 0
-    }
-}
-
-/// The window a paste would go to. `Ok(None)`: there is none, so the text is only copied.
-/// `Err`: there is one, but Windows would not let this program type into it.
-pub fn paste_target() -> Result<Option<HWND>, Blocked> {
-    let window = HWND(LAST.with(Cell::get) as *mut _);
-    // SAFETY: a query.
-    let alive = !window.is_invalid() && unsafe { IsWindow(Some(window)).as_bool() };
-    match (alive, alive && is_elevated(window)) {
-        (false, _) => Ok(None),
-        (true, true) => Err(Blocked::PasteIntoAdministrator),
-        (true, false) => Ok(Some(window)),
-    }
-}
-
-pub fn bring_forward(window: HWND) {
-    // SAFETY: allowed because this program is the one in front.
-    unsafe {
-        let _ = SetForegroundWindow(window);
-    }
-}
-
-fn key(code: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: code, dwFlags: flags, ..Default::default() } },
-    }
-}
-
-/// Presses Ctrl+V in whichever program has the keyboard.
-pub fn paste() -> Result<(), Blocked> {
-    let mut inputs = Vec::new();
-    // Keys still held from choosing the entry would change what Ctrl+V means.
-    for held in [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
-        // SAFETY: a query.
-        if unsafe { GetAsyncKeyState(i32::from(held.0)) } < 0 {
-            inputs.push(key(held, KEYEVENTF_KEYUP));
-        }
-    }
-    inputs.extend([
-        key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
-        key(VK_V, KEYBD_EVENT_FLAGS(0)),
-        key(VK_V, KEYEVENTF_KEYUP),
-        key(VK_CONTROL, KEYEVENTF_KEYUP),
-    ]);
-    // SAFETY: well-formed keyboard input.
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    // Fewer than asked: Windows blocked them (a program with more rights is in front).
-    if sent as usize == inputs.len() { Ok(()) } else { Err(Blocked::PasteRefused) }
 }
 
 // Opening things

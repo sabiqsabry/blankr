@@ -27,7 +27,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor, NSFont, NSFontWeight, NSImage,
-    NSImageSymbolConfiguration, NSLineBreakMode, NSTextField, NSView,
+    NSImageSymbolConfiguration, NSLineBreakMode, NSRunningApplication, NSTextField, NSView,
 };
 use objc2_foundation::{
     NSArray, NSBundle, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
@@ -56,6 +56,24 @@ pub fn bundle_id() -> String {
 pub fn app_id() -> String {
     let id = bundle_id();
     id.strip_suffix(crate::PANEL_SUFFIX).map(str::to_owned).unwrap_or(id)
+}
+
+/// The processes running under any of `ids` whose program file is called `program`. An
+/// app's editor and panel share its identifier on macOS; the file name tells them apart.
+pub fn running_programs(ids: &[&str], program: &str) -> Vec<Retained<NSRunningApplication>> {
+    let mut found = Vec::new();
+    for (at, id) in ids.iter().enumerate() {
+        if ids[..at].contains(id) {
+            continue;
+        }
+        for app in NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns(id)).iter() {
+            let name = app.executableURL().and_then(|url| url.lastPathComponent());
+            if name.is_some_and(|name| name.to_string() == program) {
+                found.push(app);
+            }
+        }
+    }
+    found
 }
 
 // Colors

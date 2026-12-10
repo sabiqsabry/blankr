@@ -1,40 +1,26 @@
 //! "Quit Apps on Close". One slow timer, which exists only while the setting is on, and
 //! lives on after the panel is hidden. Each tick:
 //!
-//! 1. asks the window server for every window (one call) and counts, per app and including
-//!    its helper processes, the ones a person could have opened (`blankr_core::apps::is_window`),
-//!    the ones it keeps on a desktop without showing them (minimised, or closed but kept) and
-//!    the open questions and panels above the normal layer;
-//! 2. `blankr_core::apps::CloseWatch` finds the apps that had a window and now have none, and
-//!    decides by how much is known (`Trust`):
-//!    * **Accessibility works**: after two empty checks (3 s) a short-lived thread asks the app
-//!      itself through the Accessibility interface (`ax.rs`) and the app is asked to quit,
-//!      politely, only if that agrees.
-//!    * **It does not** (not given yet, or macOS holds a stale grant for an older build): a
-//!      stricter rule from the window server's data alone: four empty checks (6 s), and no
-//!      minimised, kept, other-desktop or full-screen window, no open question or panel, not
-//!      hidden, finished starting, and a window seen since watching began. An app that is
-//!      asked twice and keeps running is left alone.
-//!
-//!    Menu bar items do not exempt an app; the "Keep running" list does.
-//!
+//! 1. reads the window server's list (`windows.rs`) and sorts every app's windows, helper
+//!    processes included, into the ones the person still has (shown, on another desktop,
+//!    minimised, hidden with the app), panels and dialogs, and leftovers the app closed or
+//!    ordered out but keeps;
+//! 2. `blankr_core::apps::CloseWatch` finds the apps that had a window and now have none for
+//!    two checks (1.5 to 3 seconds). Where Accessibility works, a short-lived thread then
+//!    asks the app for minimised windows (`ax.rs`); without it the window server's answer
+//!    stands. The app is asked to quit, normally, never forced.
 //! 3. Every change of what is known about an app is one line in the system log, subsystem
-//!    the product's id, category `quit-on-close` (no window titles, nothing on every check):
-//!    `log show --last 5m --predicate 'category == "quit-on-close"'`. The last reason for
-//!    each app is also the tip on its row in the App Manager.
-//!
-//! Why the Accessibility answer is used when there is one: the window server's list also
-//! holds invisible strips and helper windows for every app, so it can say "a window exists"
-//! (other desktops and displays, full-screen ones included) but never "none do" with
-//! certainty. The Accessibility answer cannot see other desktops but knows exactly which
-//! windows are real. Together they are safe. The stricter rule gives up speed instead: it
-//! treats anything it cannot explain as an open window. It never quits an app on a hunch,
-//! and nothing is ever forced.
+//!    the product's id, category `quit-on-close`, with the window counts (no window titles,
+//!    nothing on every check). In Terminal (zsh has its own `log`, so give the full path):
+//!    `/usr/bin/log show --last 5m --predicate 'category == "quit-on-close"'`. The last
+//!    reason for each app is also the tip on its row in the App Manager.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CString, c_void};
+use std::time::Instant;
 
-use blankr_core::apps::{Ax, CloseWatch, Outcome, Seen, Trust, Watching, Why, is_listed, judge};
+use blankr_core::apps::{CloseWatch, Held, Seen, Trust, Watching, Why, is_listed, judge};
 use blankr_ui::mac::{bundle_id, timer};
 use blankr_ui::{PANEL_SUFFIX, product};
 use dispatch2::DispatchQueue;
@@ -42,12 +28,11 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSTimer};
 
-use super::{ax, read};
+use super::{ax, read, windows};
 use crate::mac::permissions::Accessibility;
 
-/// Two checks in a row are needed with Accessibility (four without), so this is also the
-/// pause before an app is asked. Accessibility is only asked about apps that look
-/// windowless, never on every tick.
+/// Two checks in a row are needed, so this is also the pause before an app is asked.
+/// Accessibility is only asked about apps that look windowless, never on every tick.
 const INTERVAL: f64 = 1.5;
 
 /// Test builds write what they decide here, inside the test data folder.
@@ -68,6 +53,9 @@ struct State {
     trust: Option<Trust>,
     /// The person is away (locked screen, another user in front): nothing is counted.
     away: bool,
+    /// The watched apps of the last check, and when each one that was asked was asked, so
+    /// that the log can say what became of them.
+    last: HashMap<i32, (String, Option<Instant>)>,
 }
 
 thread_local! {
@@ -78,6 +66,7 @@ thread_local! {
         status: Watching::Off,
         trust: None,
         away: false,
+        last: HashMap::new(),
     });
 }
 
@@ -106,6 +95,7 @@ pub fn apply(on: bool, prompt: bool) {
             state.status = Watching::Off;
             state.trust = None;
             state.away = false;
+            state.last.clear();
             false
         } else {
             false
@@ -146,17 +136,6 @@ pub fn protected() -> Vec<String> {
         p.companion.id.to_owned(),
         p.companion.mac_panel.to_owned(),
     ]
-}
-
-/// What one thread is asked to find out about one app.
-#[derive(Clone)]
-struct Job {
-    pid: i32,
-    id: String,
-    /// Verify (is it windowless?) or probe (is the new window an ordinary one?).
-    probe: bool,
-    /// Transparent windows it keeps, which Accessibility lists as windows.
-    invisible: u32,
 }
 
 fn tick() {
@@ -228,26 +207,9 @@ fn run(wait: bool) {
     // Checked every time, so the permission works the moment it is granted, and stops
     // working the moment it is taken away or goes stale.
     let trust = trust();
-    let apps = read::running();
-    let windows = read::windows(&apps);
-    let seen: Vec<Seen> = apps
-        .iter()
-        .filter(|a| !a.id.is_empty())
-        .filter(|a| test_scope(&a.id))
-        .map(|a| {
-            let w = windows.get(&a.pid).copied().unwrap_or_default();
-            Seen {
-                pid: a.pid as u32,
-                id: a.id.clone(),
-                windows: w.normal,
-                present: w.present,
-                dialogs: w.dialogs,
-                status_item: w.status_item,
-                hidden: a.app.isHidden(),
-                launched: a.app.isFinishedLaunching(),
-            }
-        })
-        .collect();
+    #[cfg(feature = "test-hooks")]
+    let started = Instant::now();
+    let seen = look();
     let (check, generation, changes, tier) = STATE.with(|state| {
         let mut state = state.borrow_mut();
         let check = state.watch.check(&seen, &excluded, &protected(), trust);
@@ -256,70 +218,121 @@ fn run(wait: bool) {
         let tier = (state.trust != Some(trust)).then(|| state.trust.replace(trust));
         (check, state.generation, state.watch.take_changes(), tier)
     });
+    trace!("check took {:.1} ms for {} apps", started.elapsed().as_secs_f64() * 1000.0, seen.len());
     if tier.is_some() {
         log(match trust {
-            Trust::Full => "Accessibility works: apps are checked through it",
-            Trust::Basic => "Accessibility does not work for this build: using the careful window-server rule only",
+            Trust::Full => "Accessibility works: it is asked once more before each quit",
+            Trust::Basic => "Accessibility does not work for this build: going by the window list alone",
         });
     }
     for (pid, why) in changes {
         if why != Why::Protected
             && let Some(app) = seen.iter().find(|s| s.pid == pid)
         {
-            let extra = match why {
-                Why::HasWindow(n) => format!(" ({n})"),
-                _ => String::new(),
-            };
-            let menu =
-                if app.status_item && matches!(why, Why::Asked | Why::HasWindow(_)) { ", menu bar item" } else { "" };
-            log(&format!("{} pid {pid}: {}{extra}{menu}", app.id, why.label()));
+            log(&format!("{} pid {pid}: {} [{}]", app.id, why.label(), counts(&app.held)));
         }
     }
+    followed(&seen);
     #[cfg(feature = "test-hooks")]
     for s in &seen {
         trace!(
-            "  {} pid {} windows {} present {} dialogs {} status_item {} hidden {} launched {}",
-            s.id, s.pid, s.windows, s.present, s.dialogs, s.status_item, s.hidden, s.launched
+            "  {} pid {} {} hidden {} launched {} background {} hosts {}",
+            s.id,
+            s.pid,
+            counts(&s.held),
+            s.hidden,
+            s.launched,
+            s.background,
+            s.hosts_another
         );
     }
     // Without Accessibility the decision is already made: ask, after a last look.
     for &pid in &check.quit {
         let Some(app) = seen.iter().find(|s| s.pid == pid) else { continue };
-        let sent = !is_listed(&excluded, &app.id) && still_empty(pid as i32, trust) && ask_to_quit(pid as i32, &app.id);
-        if !sent {
-            not_asked(pid as i32, &app.id);
-        }
+        finish(pid as i32, &app.id, &excluded, trust);
     }
-    let jobs: Vec<Job> = check
+    let jobs: Vec<(i32, String)> = check
         .verify
         .iter()
-        .map(|&p| (p, false))
-        .chain(check.probe.iter().map(|&p| (p, true)))
-        .filter_map(|(pid, probe)| {
-            let id = seen.iter().find(|s| s.pid == pid)?.id.clone();
-            let invisible = windows.get(&(pid as i32)).map_or(0, |w| w.invisible);
-            Some(Job { pid: pid as i32, id, probe, invisible })
-        })
+        .filter_map(|&pid| Some((pid as i32, seen.iter().find(|s| s.pid == pid)?.id.clone())))
         .collect();
     if jobs.is_empty() {
         return;
     }
     if wait {
-        let answers = ask(&jobs);
-        answered(generation, answers);
+        answered(generation, ask(jobs));
     } else {
         // Accessibility calls can take as long as the app does to answer: not on this thread.
         std::thread::spawn(move || {
-            let answers = ask(&jobs);
+            let answers = ask(jobs);
             DispatchQueue::main().exec_async(move || answered(generation, answers));
         });
     }
 }
 
-type Answer = (Job, Option<Ax>);
+/// The apps as they are now.
+fn look() -> Vec<Seen> {
+    let apps = read::running();
+    let held = windows::read(&apps);
+    let declared: Vec<_> = apps.iter().map(|a| read::declared(&a.bundle)).collect();
+    apps.iter()
+        .zip(&declared)
+        .filter(|(a, _)| !a.id.is_empty() && test_scope(&a.id))
+        .map(|(a, d)| Seen {
+            pid: a.pid as u32,
+            id: a.id.clone(),
+            held: held.get(&a.pid).copied().unwrap_or_default(),
+            hidden: a.app.isHidden(),
+            launched: a.app.isFinishedLaunching(),
+            background: d.background,
+            hosts_another: declared.iter().any(|other| other.host.as_deref() == Some(a.id.as_str())),
+        })
+        .collect()
+}
 
-fn ask(jobs: &[Job]) -> Vec<Answer> {
-    jobs.iter().map(|j| (j.clone(), ax::read(j.pid))).collect()
+/// For the log: what became of apps that are no longer among the ordinary ones.
+fn followed(seen: &[Seen]) {
+    let gone: Vec<(i32, String, Option<Instant>)> = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let mut gone = Vec::new();
+        state.last.retain(|&pid, (id, asked)| {
+            let here = seen.iter().any(|s| s.pid as i32 == pid);
+            if !here {
+                gone.push((pid, id.clone(), *asked));
+            }
+            here
+        });
+        for s in seen {
+            state.last.entry(s.pid as i32).or_insert_with(|| (s.id.clone(), None));
+        }
+        gone
+    });
+    for (pid, id, asked) in gone {
+        // SAFETY: signal 0 only asks whether the process exists.
+        let running = unsafe { libc::kill(pid, 0) } == 0;
+        match asked {
+            Some(at) if !running => {
+                log(&format!("{id} pid {pid}: it has quit, {:.1} s after being asked", at.elapsed().as_secs_f64()));
+            }
+            // It took itself out of the Dock: from now on it is a menu bar or background app.
+            _ if running => log(&format!("{id} pid {pid}: no longer a Dock app, left running")),
+            _ => log(&format!("{id} pid {pid}: it has quit")),
+        }
+    }
+}
+
+fn counts(h: &Held) -> String {
+    format!(
+        "shown {} other-desktop {} minimised {} hidden {} panels {} unsure {} leftover {}",
+        h.shown, h.elsewhere, h.minimized, h.hidden, h.above, h.unsure, h.leftover
+    )
+}
+
+/// Each app asked about: its pid, id and minimised windows (`None`: it did not say).
+type Answer = (i32, String, Option<u32>);
+
+fn ask(jobs: Vec<(i32, String)>) -> Vec<Answer> {
+    jobs.into_iter().map(|(pid, id)| (pid, id, ax::minimized_windows(pid))).collect()
 }
 
 /// Back on the main thread with what the apps said.
@@ -328,26 +341,36 @@ fn answered(generation: u64, answers: Vec<Answer>) {
     if STATE.with(|state| state.borrow().generation) != generation {
         return;
     }
-    for (job, ax) in answers {
-        if job.probe {
-            let ordinary = ax.as_ref().map_or(0, Ax::documents);
-            STATE.with(|state| state.borrow_mut().watch.probed(job.pid as u32, ordinary));
-            trace!("probe {} pid {}: ordinary windows {ordinary}", job.id, job.pid);
-            continue;
-        }
-        let mut outcome = judge(ax.as_ref(), job.invisible);
-        // The last look, right before acting: the list may have changed since, and so may
-        // the "Keep running" list.
-        if outcome == Outcome::Quit && (is_listed(&excluded, &job.id) || !still_empty(job.pid, Trust::Full)) {
-            outcome = Outcome::Stay;
-        }
-        trace!("verify {} pid {}: ax {:?} -> {outcome:?}", job.id, job.pid, ax);
-        let ask = STATE.with(|state| state.borrow_mut().watch.settle(job.pid as u32, outcome));
-        report(job.pid, &job.id);
-        if ask && !ask_to_quit(job.pid, &job.id) {
-            not_asked(job.pid, &job.id);
+    for (pid, id, minimized) in answers {
+        let outcome = judge(minimized);
+        trace!("verify {id} pid {pid}: minimised {minimized:?} -> {outcome:?}");
+        let ask = STATE.with(|state| state.borrow_mut().watch.settle(pid as u32, outcome));
+        report(pid, &id);
+        if ask {
+            finish(pid, &id, &excluded, Trust::Full);
         }
     }
+}
+
+/// The last look right before acting (the windows, and the "Keep running" list, may have
+/// changed since), then the quit.
+fn finish(pid: i32, id: &str, excluded: &[String], trust: Trust) {
+    let now = look();
+    let empty = now
+        .iter()
+        .find(|s| s.pid as i32 == pid)
+        .is_some_and(|s| s.held.windows() == 0 && s.held.above == 0 && (trust == Trust::Full || s.held.unsure == 0));
+    if !(empty && !is_listed(excluded, id) && ask_to_quit(pid, id)) {
+        trace!("not asked {id} pid {pid}: empty {empty}");
+        STATE.with(|state| state.borrow_mut().watch.not_asked(pid as u32));
+        report(pid, id);
+        return;
+    }
+    STATE.with(|state| {
+        if let Some(entry) = state.borrow_mut().last.get_mut(&pid) {
+            entry.1 = Some(Instant::now());
+        }
+    });
 }
 
 /// Writes the reasons that changed because of an answer.
@@ -358,16 +381,6 @@ fn report(pid: i32, id: &str) {
             log(&format!("{id} pid {pid}: {}", why.label()));
         }
     }
-}
-
-/// The last look before asking: still no window, by the same rule that said so.
-fn still_empty(pid: i32, trust: Trust) -> bool {
-    let apps = read::running();
-    let windows = read::windows(&apps);
-    let w = windows.get(&pid).copied().unwrap_or_default();
-    let alive = apps.iter().find(|a| a.pid == pid).is_some_and(|a| !a.app.isHidden());
-    trace!("last look pid {pid}: alive {alive} windows {} present {} dialogs {}", w.normal, w.present, w.dialogs);
-    alive && w.normal == 0 && (trust == Trust::Full || (w.present == 0 && w.dialogs == 0))
 }
 
 /// Sends the normal quit. `false` means it was not sent: the process could not be found
@@ -394,12 +407,6 @@ fn ask_to_quit(pid: i32, id: &str) -> bool {
         log(&format!("{id} pid {pid}: the quit could not be sent"));
     }
     sent
-}
-
-/// The watcher had marked the app as asked, but nothing was sent: take that back.
-fn not_asked(pid: i32, id: &str) {
-    STATE.with(|state| state.borrow_mut().watch.not_asked(pid as u32));
-    report(pid, id);
 }
 
 // The system log

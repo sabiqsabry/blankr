@@ -29,16 +29,20 @@ hdiutil attach "$WORK/blankr-macOS-universal.dmg" -nobrowse -readonly -quiet -mo
 [[ -L "$MOUNT/Applications" ]] || fail "the disk image has no shortcut to Applications"
 ditto "$MOUNT/blankr.app" "$WORK/blankr.app"
 APP="$WORK/blankr.app"
-PANEL="$APP/Contents/Library/LoginItems/blankr. panel.app"
+PANEL="$APP/Contents/Helpers/blankr.app"
+LOGIN="$APP/Contents/Library/LoginItems/blankr. panel.app"
 codesign --verify --deep --strict "$APP"
 [[ $(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist") == "$VERSION" ]] || fail "wrong version"
 [[ $(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist") == com.blankr.app ]] || fail "wrong app id"
+# One identity for every permission: the panel answers to the app's own identifier.
+[[ $(plutil -extract CFBundleIdentifier raw "$PANEL/Contents/Info.plist") == com.blankr.app ]] || fail "the panel has another id"
+[[ $(plutil -extract CFBundleIdentifier raw "$LOGIN/Contents/Info.plist") == com.blankr.app.panel ]] || fail "wrong login item id"
 # macOS reads the reasons for the panel's permissions from the outer app, and ends a
 # program that asks for one without.
 for key in $(plutil -convert xml1 -o - "$PANEL/Contents/Info.plist" | grep -o 'NS[A-Za-z]*UsageDescription'); do
   plutil -extract "$key" raw "$APP/Contents/Info.plist" >/dev/null || fail "the app doesn't say why it needs $key"
 done
-for program in "$APP/Contents/MacOS/blankr" "$PANEL/Contents/MacOS/blankr-panel"; do
+for program in "$APP/Contents/MacOS/blankr" "$PANEL/Contents/MacOS/blankr-panel" "$LOGIN/Contents/MacOS/blankr-login"; do
   processors="$(lipo -archs "$program")"
   [[ $processors == *x86_64* && $processors == *arm64* ]] || fail "$program is only for $processors"
   if grep -qa BLANKR_TEST_ "$program"; then fail "$program carries test hooks"; fi

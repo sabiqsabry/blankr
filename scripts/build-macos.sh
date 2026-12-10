@@ -33,7 +33,7 @@ for argument in "$@"; do
 done
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-BUILD="${BLANKR_BUILD:-16}"
+BUILD="${BLANKR_BUILD:-17}"
 BUNDLE_ID="${BLANKR_BUNDLE_ID:-com.blankr.app}"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
@@ -105,27 +105,34 @@ xcrun actool assets/macos/Assets.xcassets --compile "$APP/Contents/Resources" --
   --output-partial-info-plist "$TARGET_DIR/icon.plist" > /dev/null
 [[ -f THIRD_PARTY_NOTICES.md ]] && cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
 
-# The menu bar helper lives inside the app, where macOS looks for login items.
-if [[ -f packaging/macos/Panel-Info.plist ]]; then
-  HELPER="$APP/Contents/Library/LoginItems/blankr. panel.app"
-  mkdir -p "$HELPER/Contents/MacOS" "$HELPER/Contents/Resources"
-  combine blankr-panel "$HELPER/Contents/MacOS/blankr-panel"
-  plist packaging/macos/Panel-Info.plist "$BUNDLE_ID.panel" "$HELPER/Contents/Info.plist"
-  cp "$APP/Contents/Resources/AppIcon.icns" "$HELPER/Contents/Resources/"
-  sign "$HELPER" "$BUNDLE_ID.panel"
-  # macOS asks for the helper's permissions in the app's name, and ends a program that
-  # asks for one the app gives no reason for.
-  for key in $(grep -o 'NS[A-Za-z]*UsageDescription' "$HELPER/Contents/Info.plist"); do
-    plutil -extract "$key" raw "$APP/Contents/Info.plist" >/dev/null ||
-      { echo "packaging/macos/Info.plist needs $key, as Panel-Info.plist has" >&2; exit 1; }
-  done
-fi
+# The menu bar panel is an app inside the app with the app's own identifier, so that every
+# permission is granted to one program, "blankr." (docs/architecture.md).
+HELPER="$APP/Contents/Helpers/blankr.app"
+mkdir -p "$HELPER/Contents/MacOS" "$HELPER/Contents/Resources/en.lproj"
+combine blankr-panel "$HELPER/Contents/MacOS/blankr-panel"
+plist packaging/macos/Panel-Info.plist "$BUNDLE_ID" "$HELPER/Contents/Info.plist"
+cp "$APP/Contents/Resources/AppIcon.icns" "$HELPER/Contents/Resources/"
+cp packaging/macos/InfoPlist.strings "$HELPER/Contents/Resources/en.lproj/"
+sign "$HELPER" "$BUNDLE_ID"
+# macOS may read the reasons for the panel's permissions from either bundle, and ends a
+# program that asks for one without.
+for key in $(grep -o 'NS[A-Za-z]*UsageDescription' "$HELPER/Contents/Info.plist"); do
+  plutil -extract "$key" raw "$APP/Contents/Info.plist" >/dev/null ||
+    { echo "packaging/macos/Info.plist needs $key, as Panel-Info.plist has" >&2; exit 1; }
+done
+
+# The login item, where the panel was up to 2.2.0 and under the identifier it had.
+LOGIN="$APP/Contents/Library/LoginItems/blankr. panel.app"
+mkdir -p "$LOGIN/Contents/MacOS" "$LOGIN/Contents/Resources"
+combine blankr-login "$LOGIN/Contents/MacOS/blankr-login"
+plist packaging/macos/Login-Info.plist "$BUNDLE_ID.panel" "$LOGIN/Contents/Info.plist"
+cp "$APP/Contents/Resources/AppIcon.icns" "$LOGIN/Contents/Resources/"
+sign "$LOGIN" "$BUNDLE_ID.panel"
+
 sign "$APP" "$BUNDLE_ID"
 codesign --verify --deep --strict "$APP"
 echo "Built $APP ($VERSION)"
-if [[ -d ${HELPER:-} ]]; then
-  echo "Panel identity macOS will remember: $(codesign -dr - "$HELPER" 2>&1 | sed -n 's/^#* *designated => //p')"
-fi
+echo "Identity macOS will remember: $(codesign -dr - "$HELPER" 2>&1 | sed -n 's/^#* *designated => //p')"
 
 if [[ $DMG == 1 ]]; then
   # The processors the download runs on, as its name says.

@@ -9,6 +9,9 @@
 //!   Builds signed with the project's certificate keep one requirement (docs/signing.md).
 //! * Granting takes effect at once, no restart; a stale entry never does.
 //! * macOS's own question is raised at most once per identity (`request_once`).
+//! * Switching a stale entry off and on does not always renew it. `repair`, behind the "Fix
+//!   Permission" button, has `tccutil` forget this program's own entry and asks again.
+//! * blankr.'s panel has the app's identifier, so the entry is the app's, "blankr.".
 //! * `watch` polls only while somebody waits and the answer is "no", and checks again when
 //!   the program becomes active, so coming back from System Settings is noticed.
 //!
@@ -21,10 +24,11 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use blankr_core::permissions::{Help, Memory, Status, Tracker, help, may_ask};
-use blankr_ui::mac::{Prefs, timer};
-use blankr_ui::product;
+use blankr_core::permissions::{Help, Memory, Status, Tracker, help, may_ask, reset_arguments};
+use blankr_ui::mac::{Prefs, app_id, bundle_id, timer};
+use blankr_ui::{PANEL_SUFFIX, product};
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationDidBecomeActiveNotification, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
@@ -120,13 +124,46 @@ impl Accessibility {
         product().panel_program
     }
 
-    /// The person says it is already on. From now on the stale-entry help is shown.
-    pub fn say_already_on() {
-        ALREADY_ON.store(true, Ordering::Relaxed);
+    pub fn help() -> Help {
+        help(&memory(), &identity())
     }
 
-    pub fn help() -> Help {
-        help(&memory(), &identity(), ALREADY_ON.load(Ordering::Relaxed))
+    /// Forgets this program's own entry in the Accessibility list, then asks again as on
+    /// the first day. Only ever for a button the person pressed: it takes away a
+    /// permission, if one matches after all, and nothing calls it by itself.
+    pub fn repair() {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        if Self::status() == Status::Granted || RUNNING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut ids = vec![bundle_id()];
+        // The entry the panel had under its own identifier, up to 2.2.0.
+        if product().login_helper.is_some() {
+            ids.push(format!("{}{PANEL_SUFFIX}", app_id()));
+        }
+        std::thread::spawn(move || {
+            for id in &ids {
+                let Some(arguments) = reset_arguments(id) else {
+                    log(&format!("not resetting \"{id}\": not an identifier of ours"));
+                    continue;
+                };
+                match std::process::Command::new("/usr/bin/tccutil").args(arguments).output() {
+                    Ok(o) if o.status.success() => log(&format!("removed the Accessibility entry of {id}")),
+                    Ok(o) => log(&format!("tccutil for {id}: {}", String::from_utf8_lossy(&o.stderr).trim())),
+                    Err(e) => log(&format!("tccutil could not be run: {e}")),
+                }
+            }
+            DispatchQueue::main().exec_async(|| {
+                // Forgotten here too, so that macOS's question is shown again.
+                let prefs = Prefs::shared();
+                prefs.set_string(ASKED, "");
+                prefs.set_string(GRANTED, "");
+                RUNNING.store(false, Ordering::SeqCst);
+                Self::request_once();
+                Self::open_settings();
+                recheck();
+            });
+        });
     }
 
     /// The sentence that goes under any feature waiting for the permission, in plain
@@ -136,11 +173,12 @@ impl Accessibility {
         let name = Self::panel_name_in_settings();
         match Self::help() {
             Help::Allow => format!(
-                "{what} In Privacy settings, turn on \u{201C}{name}\u{201D}. If it is already on, turn it off and on again."
+                "{what} In Privacy settings, turn on \u{201C}{name}\u{201D}. If it is already on and this stays, press \
+                 Fix Permission in the panel\u{2019}s settings."
             ),
             Help::Stale => format!(
-                "{what} macOS may still be holding on to an older copy of \u{201C}{name}\u{201D}. Turn it off and on \
-                 again in Privacy settings, or remove it with \u{2212} and add it again."
+                "{what} macOS is likely holding on to an older copy of \u{201C}{name}\u{201D}. Press Fix Permission in \
+                 the panel\u{2019}s settings: it removes only {name}\u{2019}s own entry and asks again."
             ),
         }
     }
@@ -177,8 +215,6 @@ struct Shared {
 thread_local! {
     static SHARED: RefCell<Shared> = RefCell::new(Shared::default());
 }
-
-static ALREADY_ON: AtomicBool = AtomicBool::new(false);
 
 fn recheck() {
     let status = Accessibility::status();
@@ -243,12 +279,13 @@ fn hook_activation() {
 
 fn memory() -> Memory {
     let prefs = Prefs::shared();
-    Memory { asked: prefs.string(ASKED), granted: prefs.string(GRANTED) }
+    let saved = |key| prefs.string(key).filter(|value| !value.is_empty());
+    Memory { asked: saved(ASKED), granted: saved(GRANTED) }
 }
 
 /// Remembers the identity that was trusted, and writes one line to the system log
-/// (`log show --predicate 'eventMessage CONTAINS "blankr permissions"'`) whenever the
-/// answer first appears or changes.
+/// (`/usr/bin/log show --last 5m --predicate 'eventMessage CONTAINS "blankr permissions"'`;
+/// zsh has a `log` of its own) whenever the answer first appears or changes.
 fn note(status: Status) {
     static LAST: OnceLock<std::sync::Mutex<Option<Status>>> = OnceLock::new();
     let mut last = LAST.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());

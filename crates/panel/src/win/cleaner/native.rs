@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use blankr_core::cleaner::winelevate::{
     self, Answer, Job, Launch, MAX_FILE_BYTES, MAX_ITEMS, REQUEST_FILE, RESULT_FILE, Roots,
 };
-use blankr_core::cleaner::{Failure, Policy, RemoveError, Remover, Request, removal_arguments, split_command};
+use blankr_core::cleaner::{
+    Failure, PENDING_FILE, Pending, Policy, RemoveError, Remover, Request, removal_arguments, split_command,
+};
 use blankr_ui::product;
 use blankr_ui::win::windows::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
@@ -248,9 +250,16 @@ pub fn own_names() -> [&'static str; 5] {
     [mine.folder, mine.name, mine.id, mine.companion.name, mine.companion.id]
 }
 
-/// The gate for this user and this program.
+/// The gate for this user and this program, with what failed before.
 pub fn policy() -> Option<Policy> {
-    Policy::windows(&roaming()?, &local()?, temp().as_deref(), &own_names())
+    let policy = Policy::windows(&roaming()?, &local()?, temp().as_deref(), &own_names())?;
+    let memory = Pending::load(&pending_file(), &policy).memory();
+    Some(policy.remembering(memory))
+}
+
+/// Where what failed is remembered, inside the product's own data folder.
+pub fn pending_file() -> PathBuf {
+    data_directory().join(PENDING_FILE)
 }
 
 /// The size and number of items in the Recycle Bin, if Windows says.

@@ -86,7 +86,7 @@ There are no settings: your default microphone, saved as one-channel AAC in an M
 | Clipboard history | ⌃⌘V | Ctrl+Alt+V |
 | Quick notes | ⌃⌘N | Ctrl+Alt+N |
 
-In clipboard history: arrows to move, Return to copy, ⌥Return / Alt+Enter to paste, ⌘1–9 / Ctrl+1–9 to pick, ⌥P / Alt+P to pin.
+In clipboard history: click an entry (or press Return, or ⌘1–9 / Ctrl+1–9) and it is pasted where you were typing; arrows to move, ⌥Return / Alt+Enter to paste, ⌥P / Alt+P to pin. To only copy, switch off **Paste straight away after choosing** in the settings, or use **Copy** in an entry's menu. (Updating keeps the choice you had.)
 
 **Cleaning Mode ends** when you hold both ⌘ keys (macOS) or both Shift keys (Windows) for three seconds, when its time runs out, or when the screen locks or sleeps.
 
@@ -120,12 +120,12 @@ Everything stays on your computer. blankr. makes no network connections of its o
 |---|---|---|
 | Audio Recording | Needs **Microphone** permission, and asks once to use the Desktop | **Microphone access**, for desktop apps too, must be on in Windows' privacy settings |
 | Screen Recording | Needs **Screen & System Audio Recording** permission (then reopen the panel), and asks once to use the Desktop | Windows 10 version 1903 or later. Leaving the panel out of videos needs version 2004; Windows 10 may draw a yellow border around what is recorded |
-| Paste straight from history | Needs **Accessibility** permission | Not into apps run as administrator |
+| Paste straight from history | Needs **Accessibility** permission; without it the entry is copied and the panel says so | Not into apps run as administrator; the entry is copied and the panel says so |
 | Clipboard history | macOS may ask to allow reading the clipboard | No permission needed |
 | Cleaning Mode | Needs **Accessibility** permission. Cannot block the power / Touch ID button; some trackpad gestures may still work; no way to switch off a Touch Bar | Cannot block Ctrl+Alt+Del, Win+L, the power button or keys handled by the keyboard itself |
 | Keep Awake | Closing the lid or choosing Sleep still sleeps | The same; on some laptops running on battery, Windows ends the request about five minutes after its sleep timeout |
 
-Releases are signed with the project's own certificate (not an Apple Developer ID), so macOS keeps the permissions you grant across updates. Updating from 2.1 or earlier, turn the entry off and on once in System Settings, or remove it and add it again.
+On a Mac every permission is given to one entry, **blankr.**. Releases are signed with the project's own certificate (not an Apple Developer ID), so macOS keeps what you grant across updates. Updating from 2.2 or earlier, allow **blankr.** under Accessibility once; an old **blankr. panel** entry there does nothing and can be removed. If an entry is switched on and the panel still says it is not, press **Fix Permission** in the panel's settings.
 
 ## Build from source
 

@@ -1,20 +1,17 @@
 //! Reading the Mac for the App Manager: which apps run, what memory they and their helper
-//! processes use (libproc, part of the system), and how many windows each has.
+//! processes use (libproc, part of the system). Its windows are in `windows.rs`.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 
 #[cfg(test)]
 use blankr_core::apps::format_size;
-use blankr_core::apps::{Proc, Root, STATUS_LAYER, group, inside, is_dialog, is_essential, is_window, owners};
+use blankr_core::apps::{Proc, Root, group, inside, is_essential, owners};
 use blankr_ui::mac::ns;
 use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
-use objc2_core_foundation::CFArray;
-use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSProcessInfo, NSString};
+use objc2_foundation::{NSBundle, NSNumber, NSProcessInfo, NSString};
 
 /// An app the user can see in the Dock.
 pub struct Running {
@@ -51,11 +48,45 @@ pub fn running() -> Vec<Running> {
     out
 }
 
+/// What an app's `Info.plist` says that matters to Quit Apps on Close.
+#[derive(Debug, Clone, Default)]
+pub struct Declared {
+    /// A menu bar or background program, even while it shows a Dock icon.
+    pub background: bool,
+    /// The app this one lives inside, as browsers' installed web apps say.
+    pub host: Option<String>,
+}
+
+thread_local! {
+    static DECLARED: std::cell::RefCell<HashMap<String, Declared>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Read once for each app folder.
+pub fn declared(bundle: &str) -> Declared {
+    DECLARED.with(|cache| cache.borrow_mut().entry(bundle.to_owned()).or_insert_with(|| read_declared(bundle)).clone())
+}
+
+fn read_declared(bundle: &str) -> Declared {
+    let Some(info) = NSBundle::bundleWithPath(&ns(bundle)) else { return Declared::default() };
+    let value = |key: &str| info.objectForInfoDictionaryKey(&ns(key));
+    // Written as a boolean, or in older apps as "1" or "YES".
+    let flag = |key: &str| {
+        value(key).is_some_and(|v| {
+            v.downcast_ref::<NSNumber>().is_some_and(NSNumber::boolValue)
+                || v.downcast_ref::<NSString>().is_some_and(|s| s.boolValue())
+        })
+    };
+    Declared {
+        background: flag("LSUIElement") || flag("LSBackgroundOnly"),
+        host: value("CrBundleIdentifier").and_then(|v| v.downcast_ref::<NSString>().map(|s| s.to_string())),
+    }
+}
+
 pub fn total_memory() -> u64 {
     NSProcessInfo::processInfo().physicalMemory()
 }
 
-fn path_of(pid: i32) -> String {
+pub fn path_of(pid: i32) -> String {
     let mut buffer = [0u8; 4096];
     // SAFETY: the buffer is as large as the size given.
     let n = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast::<c_void>(), buffer.len() as u32) };
@@ -239,196 +270,6 @@ pub fn kill_helper(pid: i32, bundle: &str) {
     }
 }
 
-/// What one app shows on screen.
-#[derive(Default, Clone, Copy)]
-pub struct Windows {
-    /// Ordinary windows, whether shown, minimised, hidden or on another desktop.
-    pub normal: u32,
-    /// It has an item in the menu bar.
-    pub status_item: bool,
-    /// Fully transparent windows of normal size, which some apps keep for good.
-    pub invisible: u32,
-    /// `normal` plus windows that are not on screen but that the window server keeps on a
-    /// desktop (minimised ones, and ones an app closed but holds on to).
-    pub present: u32,
-    /// Alerts and floating panels, on screen or on a desktop.
-    pub dialogs: u32,
-}
-
-fn number(dict: &NSDictionary<NSString, AnyObject>, key: &NSString) -> Option<f64> {
-    dict.objectForKey(key)?.downcast_ref::<NSNumber>().map(NSNumber::doubleValue)
-}
-
-thread_local! {
-    /// Which app's folder each window-owning process lives in, found once per process.
-    static OWNERS: std::cell::RefCell<HashMap<i32, String>> = std::cell::RefCell::new(HashMap::new());
-}
-
-/// The app each window owner belongs to. Windows belong to the process that made them,
-/// which for browsers and Electron apps is a helper inside the app's folder, not the app.
-fn app_of(owner: i32, pids: &HashMap<i32, usize>, bundles: &[String]) -> Option<usize> {
-    if let Some(&i) = pids.get(&owner) {
-        return Some(i);
-    }
-    let path = OWNERS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() > 4000 {
-            cache.clear();
-        }
-        cache.entry(owner).or_insert_with(|| path_of(owner)).clone()
-    });
-    bundles.iter().position(|b| inside(&path, b))
-}
-
-/// Where the window server keeps one window.
-struct Desktops {
-    /// On a desktop, but not the one in view (nor, so, on screen).
-    elsewhere: bool,
-    /// On any desktop at all, the one in view included. A minimised window is, and so is one
-    /// an app closed but kept; a window it destroyed or ordered out for good is not.
-    any: bool,
-}
-
-type SpacesFn = unsafe extern "C" fn(i32, i32, *const c_void) -> *const c_void;
-type ConnectionFn = unsafe extern "C" fn() -> i32;
-type ActiveFn = unsafe extern "C" fn(i32) -> i64;
-
-type DisplaysFn = unsafe extern "C" fn(i32) -> *const c_void;
-
-/// The desktop each display shows now. With two displays there are two, and a window on
-/// either is in view; "the active desktop" alone is only the one of the display in front.
-fn in_view_everywhere(connection: i32) -> Option<Vec<i64>> {
-    // SAFETY: looks up one symbol by name; it is declared here as every user of it does.
-    let function = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGSCopyManagedDisplaySpaces".as_ptr()) };
-    if function.is_null() {
-        return None;
-    }
-    // SAFETY: the signature of that function; the result is a new CFArray (or null).
-    let displays = unsafe {
-        let function = std::mem::transmute::<*mut c_void, DisplaysFn>(function);
-        Retained::from_raw(function(connection) as *mut NSArray<NSDictionary<NSString, AnyObject>>)?
-    };
-    let (current, id) = (ns("Current Space"), ns("id64"));
-    let spaces: Vec<i64> = displays
-        .iter()
-        .filter_map(|display| {
-            let space = display.objectForKey(&current)?;
-            let space = space.downcast_ref::<NSDictionary>()?;
-            let space: &NSDictionary<NSString, AnyObject> = unsafe { &*(space as *const NSDictionary).cast() };
-            Some(space.objectForKey(&id)?.downcast_ref::<NSNumber>()?.longLongValue())
-        })
-        .collect();
-    (!spaces.is_empty()).then_some(spaces)
-}
-
-/// The window server's own question "which desktops is this window on?", looked up by name
-/// when needed. It is not in the public headers, but every window manager on the Mac relies
-/// on it. A window that is not on screen is a real one only if it lives on a desktop other
-/// than the one in view (or another display's). Windows an app has closed but still holds
-/// are on no desktop, or on the one in view without being shown: ordered out, which is
-/// also what a hidden or minimised window looks like, and those Accessibility covers.
-/// Without these functions (a future macOS) every window that is not on screen is assumed to
-/// be a real one on another desktop, which only ever makes the watcher more careful.
-fn desktops_of() -> Option<impl Fn(i64) -> Desktops> {
-    // SAFETY: looks up three symbols by name; a missing one gives null.
-    let (spaces, connection, active) = unsafe {
-        (
-            libc::dlsym(libc::RTLD_DEFAULT, c"CGSCopySpacesForWindows".as_ptr()),
-            libc::dlsym(libc::RTLD_DEFAULT, c"CGSMainConnectionID".as_ptr()),
-            libc::dlsym(libc::RTLD_DEFAULT, c"CGSGetActiveSpace".as_ptr()),
-        )
-    };
-    if spaces.is_null() || connection.is_null() || active.is_null() {
-        return None;
-    }
-    // SAFETY: the signatures of these functions as every user of them declares them.
-    let (spaces, connection, active): (SpacesFn, ConnectionFn, ActiveFn) = unsafe {
-        (
-            std::mem::transmute::<*mut c_void, SpacesFn>(spaces),
-            std::mem::transmute::<*mut c_void, ConnectionFn>(connection),
-            std::mem::transmute::<*mut c_void, ActiveFn>(active),
-        )
-    };
-    // SAFETY: plain calls with no arguments to keep.
-    let (connection, in_view) = unsafe {
-        let c = connection();
-        (c, active(c))
-    };
-    let in_view = in_view_everywhere(connection).unwrap_or_else(|| vec![in_view]);
-    Some(move |number: i64| -> Desktops {
-        let list = NSArray::from_retained_slice(&[NSNumber::new_i64(number)]);
-        // SAFETY: "all desktops" is mask 7; the list is a CFArray of one number. The result
-        // is a new CFArray of numbers, which `Retained` releases.
-        unsafe {
-            let found = spaces(connection, 7, Retained::as_ptr(&list).cast());
-            if found.is_null() {
-                return Desktops { elsewhere: true, any: true };
-            }
-            let found: Retained<NSArray<AnyObject>> = Retained::from_raw(found as *mut NSArray<AnyObject>).unwrap();
-            let ids: Vec<i64> =
-                found.iter().filter_map(|v| v.downcast_ref::<NSNumber>().map(NSNumber::longLongValue)).collect();
-            Desktops { elsewhere: !ids.is_empty() && !ids.iter().any(|id| in_view.contains(id)), any: !ids.is_empty() }
-        }
-    })
-}
-
-/// Windows by app, from the window server's full list. Reading the owner, layer, size and
-/// transparency needs no permission (only window titles do, and these are not read).
-/// `is_window` leaves out the helper windows that make the raw count useless.
-pub fn windows(apps: &[Running]) -> HashMap<i32, Windows> {
-    let mut out: HashMap<i32, Windows> = HashMap::new();
-    // The whole list, not only what is on screen.
-    let Some(list) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionAll, 0) else { return out };
-    // SAFETY: a CFArray of CFDictionary is toll-free bridged with NSArray of NSDictionary.
-    let list: &NSArray<NSDictionary<NSString, AnyObject>> = unsafe { &*(&*list as *const CFArray).cast() };
-    let (owner, layer, alpha, bounds) =
-        (ns("kCGWindowOwnerPID"), ns("kCGWindowLayer"), ns("kCGWindowAlpha"), ns("kCGWindowBounds"));
-    let (width, height) = (ns("Width"), ns("Height"));
-    let (number_key, on_screen) = (ns("kCGWindowNumber"), ns("kCGWindowIsOnscreen"));
-    let desktops = desktops_of();
-    let pids: HashMap<i32, usize> = apps.iter().enumerate().map(|(i, a)| (a.pid, i)).collect();
-    let bundles: Vec<String> = apps.iter().map(|a| a.bundle.clone()).collect();
-    for window in list.iter() {
-        let (Some(owner), Some(layer)) = (number(&window, &owner), number(&window, &layer)) else { continue };
-        let Some(app) = app_of(owner as i32, &pids, &bundles) else { continue };
-        let entry = out.entry(apps[app].pid).or_default();
-        if layer as i64 == STATUS_LAYER {
-            entry.status_item = true;
-        }
-        let alpha = number(&window, &alpha).unwrap_or(1.0);
-        let size = window.objectForKey(&bounds).and_then(|b| {
-            let b = b.downcast_ref::<NSDictionary>()?;
-            let b: &NSDictionary<NSString, AnyObject> = unsafe { &*(b as *const NSDictionary).cast() };
-            Some((number(b, &width)?, number(b, &height)?))
-        });
-        if alpha <= 0.0 && size.is_some_and(|(w, h)| is_window(layer as i64, 1.0, w, h)) {
-            entry.invisible += 1;
-        }
-        let counted = size.is_some_and(|(w, h)| is_window(layer as i64, alpha, w, h));
-        let dialog = size.is_some_and(|(w, h)| is_dialog(layer as i64, alpha, w, h));
-        if counted || dialog {
-            let shown = window
-                .objectForKey(&on_screen)
-                .is_some_and(|v| v.downcast_ref::<NSNumber>().is_some_and(NSNumber::boolValue));
-            let placed = match (&desktops, number(&window, &number_key)) {
-                (Some(desktops), Some(number)) => desktops(number as i64),
-                _ => Desktops { elsewhere: true, any: true },
-            };
-            if counted {
-                if shown || placed.elsewhere {
-                    entry.normal += 1;
-                }
-                if shown || placed.any {
-                    entry.present += 1;
-                }
-            } else if shown || placed.any {
-                entry.dialogs += 1;
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +286,6 @@ mod tests {
         for item in &items {
             eprintln!("{} {} {} procs", item.app.name, format_size(item.memory), item.processes);
         }
-        let _ = windows(&running());
+        let _ = super::super::windows::read(&running());
     }
 }

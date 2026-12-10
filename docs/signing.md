@@ -6,7 +6,7 @@ macOS stores a permission (Accessibility, Screen Recording, ...) against the pro
 
 Seen on the owner's Mac (unified log, subsystem `com.apple.TCC`):
 
-- The permission belongs to `com.blankr.app.panel` (the helper "blankr. panel", which has its own bundle id; the editor is `com.blankr.app`).
+- Up to 2.2.0 the permission belonged to `com.blankr.app.panel` (the helper "blankr. panel", which had its own bundle id). It now belongs to `com.blankr.app`; see "Permissions" in [architecture.md](architecture.md).
 - `Failed to match existing code requirement for subject com.blankr.app.panel and service kTCCServiceAccessibility`, with the stored requirement `cdhash H"9cdd699e..." or H"57f0dadc..."` while the installed build is `H"00c1b2a9..." or H"dcc5687e..."`.
 - The installed helper asked macOS with the prompt option (`TCCAccessRequest`) five times in one day, because every paste, every Cleaning Mode start and every switch called `AXIsProcessTrustedWithOptions(prompt: true)`.
 
@@ -16,7 +16,7 @@ The program now records the identity it was last trusted under and the identity 
 
 A code signing certificate that is the same for every build gives the requirement
 
-    identifier "com.blankr.app.panel" and certificate leaf = H"<certificate hash>"
+    identifier "com.blankr.app" and certificate leaf = H"<certificate hash>"
 
 which does not change when the program does. Checked on this Mac with a throwaway app and a throwaway keychain (both deleted): two different executables signed with one self-signed certificate had the identical requirement, and the requirement from the first still verified the second. (Whether macOS's permission database then keeps a grant across such builds was **not** tested here, because that means granting a permission by hand; it is the documented behaviour, and `scripts/test-macos-permissions.sh` on a GitHub machine can check it.)
 
@@ -38,7 +38,7 @@ On another Mac, import the backup: `security import blankr-signing.p12 -k ~/Libr
 
     BLANKR_SIGN_IDENTITY="blankr. code signing" scripts/build-macos.sh
 
-The script prints the identity macOS will remember. Without the variable it signs ad hoc and says so. Use it for every build installed over the real app. Check: `codesign -dr - "dist/blankr.app/Contents/Library/LoginItems/blankr. panel.app"` shows `identifier ... and certificate leaf = H"..."`, not `cdhash`.
+The script prints the identity macOS will remember. Without the variable it signs ad hoc and says so. Use it for every build installed over the real app. Check: `codesign -dr - dist/blankr.app/Contents/Helpers/blankr.app` shows `identifier ... and certificate leaf = H"..."`, not `cdhash`.
 
 `security find-identity -p codesigning` lists the certificate as `CSSMERR_TP_NOT_TRUSTED` (and not at all with `-v`). That is expected for a self-signed certificate: `codesign` signs with it all the same, with no dialog. Do not add trust settings for it.
 
@@ -48,18 +48,19 @@ The script prints the identity macOS will remember. Without the variable it sign
 
 ### What people see
 
-- **First update after this change:** the stored requirement is still the old cdhash, so it does not match. People turn "blankr. panel" off and on again in Accessibility once (the panel says so, in plain words, with a button that opens the page). Nobody can avoid this one time.
+- **First update from 2.2.0 or earlier:** Accessibility was granted to "blankr. panel". The panel is now "blankr.", so people allow "blankr." once; the old "blankr. panel" entry does nothing and can be removed with − (**Fix Permission** removes it too). Screen Recording, Full Disk Access and Microphone were already filed under the app and stay, if the app was signed with the certificate when they were granted.
+- **An entry that is on and does not match** (an older ad-hoc build, version 1): **Fix Permission** in the panel's settings, or remove it with − and add it again.
 - **Every update after that:** the permission stays.
 - **Fresh installs:** one request, once.
 - If the key is ever lost or replaced: the same one-time step again.
 
 ### Ad hoc, with a requirement that names only the id (not on by default)
 
-`BLANKR_ADHOC_STABLE_DR=1 scripts/build-macos.sh` signs ad hoc with `-r='designated => identifier "com.blankr.app.panel"'`. `codesign` accepts it and verifies it. It is off because (1) macOS's reaction was not testable without granting a permission by hand, and (2) it is weaker: any ad-hoc program that calls itself `com.blankr.app.panel` would match the grant. A certificate pins the key and does not have that weakness.
+`BLANKR_ADHOC_STABLE_DR=1 scripts/build-macos.sh` signs ad hoc with a requirement that names only each bundle's identifier. `codesign` accepts it and verifies it. It is off because (1) macOS's reaction was not testable without granting a permission by hand, and (2) it is weaker: any ad-hoc program that calls itself `com.blankr.app` would match the grant. A certificate pins the key and does not have that weakness.
 
 ## The panel's bundle id
 
-The helper is already `com.blankr.app.panel` (`BUNDLE_ID.panel` in `build-macos.sh`), separate from the editor's `com.blankr.app`, so no change is needed. The panel reads and writes the shared preferences domain `com.blankr.app` as a suite, which keeps editor and panel preferences together; the permission bookkeeping uses keys `permissions.accessibility.asked` and `permissions.accessibility.granted` there, written only by the panel.
+The panel's bundle id is the app's, `com.blankr.app`, so that macOS keeps one entry for each permission (see "Permissions" in [architecture.md](architecture.md)). `com.blankr.app.panel` is left to the login item, which asks for nothing. The preferences domain is `com.blankr.app` as before, and notes, history and settings stay where they are.
 
 ## Windows
 

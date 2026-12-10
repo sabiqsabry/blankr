@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
+use super::gate::Gate;
 use super::places::{AppIdentity, Class, Location};
 use super::remove::Request;
 use super::safety::{Action, Policy};
@@ -79,6 +80,8 @@ pub fn measure(path: &Path, cancel: &AtomicBool) -> Size {
 pub struct Skipped {
     pub dirs: Vec<PathBuf>,
     pub inside: bool,
+    /// Items found that nothing can remove from here. They are not listed.
+    pub protected: usize,
 }
 
 impl Skipped {
@@ -99,6 +102,16 @@ impl Skipped {
             self.note(dir);
         }
         self.inside |= now.inside;
+        self.protected = self.protected.max(now.protected);
+    }
+
+    /// "2 items are protected by the system and were left out."
+    pub fn protected_text(&self, system: &str) -> Option<String> {
+        match self.protected {
+            0 => None,
+            1 => Some(format!("1 item is protected by {system} and was left out.")),
+            n => Some(format!("{n} items are protected by {system} and were left out.")),
+        }
     }
 
     /// "3 folders were skipped because macOS keeps them private."
@@ -125,14 +138,26 @@ pub struct Found {
     pub class: Class,
     pub size: u64,
     pub selected: bool,
-    /// Shared by every user: removing it needs the administrator's password.
+    /// Removing it needs the administrator's password.
     pub locked: bool,
+    /// macOS keeps it private: without Full Disk Access it cannot be ticked, and a password
+    /// does not help.
+    pub private: bool,
 }
 
 impl Found {
     pub fn app(path: PathBuf, size: u64) -> Found {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Found { path, name, what: "Application", class: Class::App, size, selected: true, locked: false }
+        Found {
+            path,
+            name,
+            what: "Application",
+            class: Class::App,
+            size,
+            selected: true,
+            locked: false,
+            private: false,
+        }
     }
 }
 
@@ -192,19 +217,26 @@ pub fn find_leftovers(
             if policy.check(&path, Action::Trash).is_err() {
                 continue;
             }
-            let size = measure(&path, cancel);
+            let gate = policy.gate(&path);
+            if gate == Gate::Never {
+                skipped.protected += 1;
+                continue;
+            }
+            // Private data is not looked into, so its size is not known.
+            let private = gate == Gate::FullDiskAccess;
+            let size = if private { Size::default() } else { measure(&path, cancel) };
             skipped.inside |= size.denied;
             let class = location.class();
-            // Shared folders need the password; so does anything somebody else owns.
-            let locked = location.locked() || policy.owned_by_other(&path);
+            let selected = class.selected_by_default() && !private && gate != Gate::Locked;
             found.push(Found {
                 path,
                 name,
                 what: location.label(),
                 class,
                 size: size.bytes,
-                selected: class.selected_by_default(),
-                locked,
+                selected,
+                locked: gate == Gate::Password,
+                private,
             });
         }
     }
@@ -299,6 +331,10 @@ mod tests {
         let policy = Policy::mac(&home, None, &["Mine"]).unwrap();
         let (found, skipped) = find_leftovers(&policy, &mac_places(&home), &app(), &AtomicBool::new(false));
         assert!(skipped.is_empty());
+        // Containers are not offered without Full Disk Access (a Mac rule).
+        let private = found.iter().filter(|f| f.private).count();
+        assert!(found.iter().filter(|f| f.private).all(|f| !f.selected && f.size == 0));
+        assert_eq!(private, if cfg!(windows) { 0 } else { 2 });
         let names: Vec<(&str, Class)> = found.iter().map(|f| (f.name.as_str(), f.class)).collect();
         let has = |n: &str| names.iter().any(|(name, _)| *name == n);
         for expected in [
@@ -333,6 +369,7 @@ mod tests {
             size,
             selected,
             locked: false,
+            private: false,
         };
         let mut list = vec![mk("a", 100, Class::Safe, true), mk("b", 50, Class::MayHoldData, false)];
         assert_eq!(selected_bytes(&list), 100);
@@ -379,12 +416,12 @@ mod tests {
         assert_eq!(s.text("macOS").unwrap(), "1 folder was skipped because macOS keeps them private.");
         s.note(Path::new("/b"));
         assert_eq!(s.text("macOS").unwrap(), "2 folders were skipped because macOS keeps them private.");
-        let inside = Skipped { dirs: vec![], inside: true };
+        let inside = Skipped { inside: true, ..Skipped::default() };
         assert!(inside.text("Windows").unwrap().contains("inside were skipped because Windows"));
         // A second look at /a that works leaves only /b; one that fails again keeps it.
         s.update(&[PathBuf::from("/a")], Skipped::default());
         assert_eq!(s.dirs, vec![PathBuf::from("/b")]);
-        s.update(&[PathBuf::from("/b")], Skipped { dirs: vec![PathBuf::from("/b")], inside: false });
+        s.update(&[PathBuf::from("/b")], Skipped { dirs: vec![PathBuf::from("/b")], ..Skipped::default() });
         assert_eq!(s.dirs, vec![PathBuf::from("/b")]);
     }
 
@@ -398,6 +435,7 @@ mod tests {
             size,
             selected,
             locked: false,
+            private: false,
         };
         let mut list = vec![
             mk("app", 9, Class::App, true),

@@ -1,13 +1,11 @@
-//! Asking other apps, through the Accessibility interface, which windows they have. This
-//! is what tells a closed window from a minimised or hidden one without guessing, and what
-//! the window server's own list cannot do. It needs the Accessibility permission (without
-//! it `close.rs` uses a stricter check that does not call this). A call can hang on an app
-//! that is stuck, so every call has a short timeout and the whole check runs off the main
-//! thread (see `close.rs`).
+//! The second opinion before a quit, where Accessibility works: does the app itself list a
+//! minimised window? The window server already says so on current macOS; this covers older
+//! ones and agrees with it on new ones. Only the window list and each window's minimised
+//! flag are asked for. A call can hang on an app that is stuck, so every call has a short
+//! timeout and the whole check runs off the main thread (see `close.rs`).
 
 use std::ffi::c_void;
 
-use blankr_core::apps::{Ax, AxWindow};
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
 
@@ -28,14 +26,6 @@ unsafe extern "C" {
     fn CFBooleanGetValue(boolean: *const c_void) -> u8;
 }
 
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    fn AXValueGetValue(value: *const c_void, kind: u32, out: *mut c_void) -> u8;
-}
-
-/// `kAXValueTypeCGSize`.
-const SIZE_VALUE: u32 = 2;
-
 /// A short answer time: an app that does not reply in this long is left alone this time.
 const TIMEOUT: f32 = 0.25;
 
@@ -49,38 +39,17 @@ impl Drop for Owned {
     }
 }
 
-/// The attribute's value, or the error code the system gave.
-fn attribute(element: Element, name: &str) -> Result<Owned, i32> {
+fn attribute(element: Element, name: &str) -> Option<Owned> {
     let name = NSString::from_str(name);
     let mut value: *const c_void = std::ptr::null();
     // SAFETY: a valid element, a string object (toll-free bridged with CFString) and room for the result.
     let error = unsafe { AXUIElementCopyAttributeValue(element, Retained::as_ptr(&name), &mut value) };
-    if error == 0 && !value.is_null() { Ok(Owned(value)) } else { Err(error) }
+    (error == 0 && !value.is_null()).then(|| Owned(value))
 }
 
-fn text(element: Element, name: &str) -> Option<String> {
-    let value = attribute(element, name).ok()?;
-    // SAFETY: a CFString is an NSString; this adds its own reference and `value` keeps its one.
-    let string = unsafe { Retained::<NSString>::retain(value.0 as *mut NSString) }?;
-    Some(string.to_string())
-}
-
-fn flag(element: Element, name: &str) -> bool {
-    // SAFETY: AXMinimized is a CFBoolean; the value is released by `Owned`.
-    attribute(element, name).is_ok_and(|v| unsafe { CFBooleanGetValue(v.0) } != 0)
-}
-
-fn size(element: Element) -> Option<(f64, f64)> {
-    let value = attribute(element, "AXSize").ok()?;
-    let mut out = [0f64; 2];
-    // SAFETY: AXSize is an AXValue holding a CGSize, which is two doubles.
-    let ok = unsafe { AXValueGetValue(value.0, SIZE_VALUE, out.as_mut_ptr().cast()) } != 0;
-    ok.then_some((out[0], out[1]))
-}
-
-/// What `pid` says about its windows, or `None` when it can't be read: no permission, an
-/// app that does not answer, or one that is starting or quitting. Never a guess.
-pub fn read(pid: i32) -> Option<Ax> {
+/// How many minimised windows `pid` lists, or `None` when it can't be read: no permission,
+/// an app that does not answer, or one that is starting or quitting. Never a guess.
+pub fn minimized_windows(pid: i32) -> Option<u32> {
     // SAFETY: plain creation; released by `Owned`.
     let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
     if app.0.is_null() {
@@ -88,20 +57,19 @@ pub fn read(pid: i32) -> Option<Ax> {
     }
     // SAFETY: a valid element.
     unsafe { AXUIElementSetMessagingTimeout(app.0, TIMEOUT) };
-    let windows = attribute(app.0, "AXWindows").ok()?;
+    let windows = attribute(app.0, "AXWindows")?;
     // SAFETY: the value of AXWindows is a CFArray of elements, which `windows` keeps alive.
     let count = unsafe { CFArrayGetCount(windows.0) };
-    let mut found = Vec::new();
+    let mut found = 0;
     for i in 0..count {
         // SAFETY: in range; the element lives as long as the array.
         let window = unsafe { CFArrayGetValueAtIndex(windows.0, i) };
         // SAFETY: a valid element.
         unsafe { AXUIElementSetMessagingTimeout(window, TIMEOUT) };
-        found.push(AxWindow {
-            subrole: text(window, "AXSubrole").unwrap_or_default(),
-            minimized: flag(window, "AXMinimized"),
-            size: size(window),
-        });
+        // SAFETY: AXMinimized is a CFBoolean; the value is released by `Owned`.
+        if attribute(window, "AXMinimized").is_some_and(|v| unsafe { CFBooleanGetValue(v.0) } != 0) {
+            found += 1;
+        }
     }
-    Some(Ax { windows: found })
+    Some(found)
 }

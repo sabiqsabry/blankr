@@ -57,8 +57,8 @@ stop() {
   # A request left on the screen would cover what comes next.
   killall UserNotificationCenter 2>/dev/null || true
 }
-# permit <database> <service> <0 refused | 2 allowed>, for the app and for the panel inside
-# it, whichever the system holds responsible.
+# permit <database> <service> <0 refused | 2 allowed>, for the app's identifier and for the
+# one with ".panel" on the end (the panel's up to 2.2.0).
 permit() {
   local as=() client
   [[ $1 == "$SYSTEM_TCC" ]] && as=(sudo)

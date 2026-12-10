@@ -256,20 +256,14 @@ impl PanelWindow {
         self.panel.orderOut(None);
     }
 
-    pub fn has_keyboard(&self) -> bool {
-        self.panel.isKeyWindow()
+    /// Leaves the screen without the fade, handing the keyboard straight back.
+    pub fn hide_at_once(&self) {
+        self.panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        self.panel.orderOut(None);
     }
 
-    /// Hands typing back to the app in front while the panel stays on screen.
-    pub fn give_back_keyboard(&self) {
-        if !self.has_keyboard() {
-            return;
-        }
-        self.panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
-        // Leaving the screen is what makes macOS return the keyboard.
-        self.panel.orderOut(None);
-        self.panel.orderFrontRegardless();
-        self.set_animation();
+    pub fn has_keyboard(&self) -> bool {
+        self.panel.isKeyWindow()
     }
 }
 

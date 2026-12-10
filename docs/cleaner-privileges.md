@@ -1,6 +1,6 @@
 # Why items survive the password, and what the Cleaner does about it
 
-In plain words. The code is in `crates/core/src/cleaner/` (`elevate.rs`, `access.rs`, `flow.rs`, `report.rs`) and `crates/panel/src/mac/cleaner/native.rs`.
+In plain words. The code is in `crates/core/src/cleaner/` (`gate.rs`, `elevate.rs`, `access.rs`, `pending.rs`, `flow.rs`, `report.rs`) and `crates/panel/src/mac/cleaner/native.rs`.
 
 ## The problem
 
@@ -24,7 +24,7 @@ The password step runs one fixed `/bin/sh` script as root through `osascript ...
 macOS 27.2.1, SIP on, sealed system volume, one data volume (so no item is on a different disk from the Trash).
 
 - **Root-owned apps in `/Applications`**: 15 `.app` bundles (CapCut, Telegram, WhatsApp, Xcode, Tailscale, Google Drive, Docs, Sheets and Slides, FastVPN, Microsoft Edge, The Unarchiver, Unsplash Wallpapers, SF Symbols, Developer). `/Applications` is `root:admin drwxrwxr-x`. Moving a folder out of its parent needs write access to the folder itself, so the user cannot do it (Apple's DTS says the same: "there is no good solution to this problem" without escalation). Root can. Ten of the fifteen carry `com.apple.macl`.
-- **After the password these hit macOS App Management.** Apple's protection (macOS 13 and later) stops a process from changing another developer's app unless it was allowed in System Settings. It is not lifted by being root: a forum log shows `/usr/sbin/installer` with `euid=0` refused by `tccd` for `kTCCServiceSystemPolicyAppBundles`. The process macOS holds responsible for our root script is this program (it started `osascript`), so the permission must be given to this program. This is the most likely reason apps survived the password; I could not run the real root step to prove it on this Mac (see the end).
+- **After the password these hit macOS App Management.** Apple's protection (macOS 13 and later) stops a process from changing another developer's app unless it was allowed in System Settings. It is not lifted by being root: a forum log shows `/usr/sbin/installer` with `euid=0` refused by `tccd` for `kTCCServiceSystemPolicyAppBundles`. macOS holds the **outermost app** responsible for what the panel does (seen in the `tccd` log: accessing `com.blankr.app.panel`, subject `com.blankr.app`), so Full Disk Access and App Management are given to **blankr.**, not to "blankr. panel". This is the most likely reason apps survived the password; I could not run the real root step to prove it on this Mac (see the end).
 - **System-wide leftovers**: `/Library/Application Support/{Adobe,Google,Mozilla,VMware,Logi,Inspera Integrity Browser}` (`root:wheel 755`: need the password), `/Library/LaunchDaemons/com.macpaw.CleanMyMac5.Agent.plist` and `/Library/PrivilegedHelperTools/com.macpaw.CleanMyMac5.Agent` (root-owned). `/Library/Application Support/Microsoft` is refused by name (protected on purpose).
 - **The user's own data that even the user cannot touch**: `~/Library/Application Support/discord` and `Microsoft Edge` carry `com.apple.macl` and answer "Operation not permitted" to listing and writing, though they are mine and mode 700. Every item in `~/Library/Group Containers` (about 200) and `~/Library/Containers` is the same. This is macOS privacy protection (App Data / Full Disk Access). The look was made from a tool process without Full Disk Access, which is the same position as this program without it. These items fail with EPERM in the first pass. They are not "needs password", and root is no better off, so they are now reported as Privacy with Full Disk Access.
 - **System items that are never touched**: about 100 `com.apple.*` folders in the user temp folder with flags `sunlnk` and the `com.apple.rootless` attribute (kept by name and by flag); `/Applications/Safari.app` is a link into the system volume with the `restricted` flag.
@@ -55,15 +55,25 @@ Sources: Apple DTS on removing root-owned apps (https://developer.apple.com/foru
 1. **The one-time `osascript` root script stays, and is repaired** (all of the list above). It is enough for what a password can fix: items that belong to root or another user.
 2. **`SMAppService` helper: not done.** Apple's own engineer tells people to sign the app and the helper with the same Apple-issued identity, and says ad hoc ("Sign to Run Locally") builds show exactly the kind of failures reported; one report shows a daemon of an unidentified developer that would not run even when switched on. blankr. is ad hoc signed (`codesign -dv` says `Signature=adhoc`, no team). I found no Apple text that says an ad hoc app can never register a daemon, so this is "not supported in practice and not worth it", not proven impossible. It would also mean a root daemon that stays, which the owner's rule rules out unless clearly justified. A helper would still be blocked by privacy protection unless it gets Full Disk Access itself (the forum threads above).
 3. **Full Disk Access guidance** stays for private places and for what still fails with "Operation not permitted" after the password.
-4. **App Management guidance is new**: `Reason::AppManagement`, `Fix::AppManagement`, `Fix::settings_url()` (`x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles`), and a line in the report that names the program as System Settings shows it (`Product::panel_program`). Whether Full Disk Access also covers app bundles I could not confirm from a source, so only App Management is named for apps.
+4. **App Management guidance is new**: `Reason::AppManagement`, `Fix::AppManagement`, `Fix::settings_url()` (`x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles`), and a line in the report that names the app as System Settings lists it (the product's name; one function, `native::program_name`). Whether Full Disk Access also covers app bundles I could not confirm from a source, so only App Management is named for apps.
 5. **Locked items**: a flag the **owner** set (`uchg`, `uappnd`) is not "protected by macOS". The Cleaner offers "Unlock and remove" (`flow::unlock_and_clean`): per item, after the user confirmed that item, it clears only those two flags on the item itself (not inside it) and moves it to the Trash. A user's own item needs no password; another owner's goes through the same password step with unlock switched on for exactly those items. It never touches `schg`, `restricted`, `sunlnk`, `sappnd` or SIP paths, and these are reported as "macOS protects it".
 6. **Other users' files are never touched**: the allow-list is the current user's roots and exact app matches in `/Library`; the script re-checks the home folder belongs to the user.
+
+## Asking first, and remembering (the second round)
+
+Reports of "needs your password" that came back after the password had two causes: macOS's own caches (CloudKit, FamilyCircle) refused their **owner** with the same words as a permission problem, so they were called "needs your password"; and what could never work was forgotten, so the next scan offered it again.
+
+- `gate.rs` looks before anything is offered (it reads and asks, `access(2)`, and changes nothing). `EACCES` means ownership or modes: the password helps. `EPERM` means macOS itself refuses: a password does not. The result is Open, Password, Full Disk Access, Locked or **Never**.
+- What is Never is not listed, not measured and not counted. Private clutter is left out; an app's private leftovers are shown but cannot be ticked until Full Disk Access is on.
+- Apple's caches that are not named `com.apple.*` (CloudKit, FamilyCircle, familycircled, GeoServices, PassKit) are protected by name, in the gate and in the root script.
+- "Needs your password" is said only where ownership or modes are in the way, and the root script is never started for anything else.
+- What was refused even with the password, or is protected, is remembered in `cleaner-waiting.txt` (on both systems). It is not shown as waiting and not offered again. A saved "needs your password" that a password cannot help is corrected when read.
 
 ## Classes after this change
 
 | Class | When | What the report says and offers |
 |---|---|---|
-| Needs administrator | owned by root or another user, not writable | The password step, once |
+| Needs administrator | owned by root or another user, or modes that forbid it (`EACCES`) | The password step, once |
 | Privacy | EPERM in a private place, on an item with `com.apple.macl`, or EPERM after the password that nothing else explains | Full Disk Access, for the named program |
 | App Management | EPERM on another developer's app | App Management, for the named program |
 | In use | the system says busy; a running app | Quit it, then try again |

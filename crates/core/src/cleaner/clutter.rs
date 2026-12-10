@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use super::gate::Gate;
 use super::places::{bundle_id_of_entry, under};
 use super::remove::Request;
 use super::safety::{Action, Policy};
@@ -75,9 +76,8 @@ pub struct Item {
     pub name: String,
     pub size: u64,
     pub selected: bool,
-    /// Belongs to somebody else (another user or the administrator). Moving it to the Trash
-    /// asks for the Mac's password; in the Trash category it cannot be emptied from here at
-    /// all, so it is never ticked.
+    /// Only ownership or file permissions are in the way: moving it to the Trash asks for the
+    /// Mac's password.
     pub locked: bool,
 }
 
@@ -106,42 +106,27 @@ impl CategoryResult {
         self.items.iter().map(|i| i.size).sum()
     }
 
-    /// Whether the item may be ticked at all: what is in the Trash and belongs to somebody
-    /// else cannot be emptied from here.
-    pub fn removable(&self, item: &Item) -> bool {
-        !(item.locked && self.category.action() == Action::Delete)
-    }
-
-    /// All, some or none of the items that can be ticked are ticked.
+    /// All, some or none of the items are ticked.
     pub fn tick(&self) -> Tick {
-        let (mut on, mut off) = (0, 0);
-        for item in self.items.iter().filter(|i| self.removable(i)) {
-            if item.selected {
-                on += 1;
-            } else {
-                off += 1;
-            }
-        }
-        match (on, off) {
-            (0, _) => Tick::None,
-            (_, 0) => Tick::All,
-            _ => Tick::Some,
+        let on = self.items.iter().filter(|i| i.selected).count();
+        if on == 0 {
+            Tick::None
+        } else if on == self.items.len() {
+            Tick::All
+        } else {
+            Tick::Some
         }
     }
 
-    /// Ticks or unticks everything that can be ticked. (A mixed box that is clicked
-    /// becomes all ticked: the caller passes `true` for that.)
+    /// Ticks or unticks everything. (A mixed box that is clicked becomes all ticked: the
+    /// caller passes `true` for that.)
     pub fn set_all(&mut self, on: bool) {
-        let delete = self.category.action() == Action::Delete;
-        for item in &mut self.items {
-            item.selected = on && !(item.locked && delete);
-        }
+        self.items.iter_mut().for_each(|i| i.selected = on);
     }
 
     /// How many ticked items need the password, and their size.
     pub fn selected_locked(&self) -> (usize, u64) {
-        let delete = self.category.action() == Action::Delete;
-        self.items.iter().filter(|i| i.selected && i.locked && !delete).fold((0, 0), |(n, b), i| (n + 1, b + i.size))
+        self.items.iter().filter(|i| i.selected && i.locked).fold((0, 0), |(n, b), i| (n + 1, b + i.size))
     }
 
     /// How many items are ticked, and their size.
@@ -164,6 +149,8 @@ pub struct Scan {
     /// Folders that were skipped because the system keeps them private.
     pub skipped: Skipped,
     pub cancelled: bool,
+    /// Items in the Trash that cannot be emptied from here. They are not listed or counted.
+    pub left_in_bin: usize,
 }
 
 impl Scan {
@@ -189,6 +176,7 @@ impl Scan {
         }
         self.skipped.update(rescanned, other.skipped);
         self.cancelled |= other.cancelled;
+        self.left_in_bin = self.left_in_bin.max(other.left_in_bin);
     }
 
     /// This category's share of everything found, 0.0 to 1.0.
@@ -199,11 +187,6 @@ impl Scan {
     /// Ticked items that will need the Mac's password, and their size.
     pub fn selected_locked(&self) -> (usize, u64) {
         self.categories.iter().map(CategoryResult::selected_locked).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-    }
-
-    /// Items that nothing here can remove (in the Trash, owned by somebody else).
-    pub fn unremovable(&self) -> usize {
-        self.categories.iter().map(|c| c.items.iter().filter(|i| !c.removable(i)).count()).sum()
     }
 
     /// Everything that was found, ticked or not.
@@ -316,6 +299,16 @@ fn item(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
+    // What cannot be removed from here is not listed, not measured and not counted.
+    let gate = policy.gate(&path);
+    match gate {
+        Gate::Never => return None,
+        Gate::FullDiskAccess => {
+            skipped.inside = true;
+            return None;
+        }
+        Gate::Open | Gate::Password | Gate::Locked => {}
+    }
     let size = measure(&path, cancel);
     skipped.inside |= size.denied;
     if !rule.min_age.is_zero() {
@@ -327,14 +320,16 @@ fn item(
     if rule.skip_running && belongs_to_running(&name, ctx.running) {
         return None;
     }
-    let locked = policy.owned_by_other(&path);
-    Some(Item { path, name, size: size.bytes, selected: rule.selected, locked })
+    let selected = rule.selected && gate != Gate::Locked;
+    Some(Item { path, name, size: size.bytes, selected, locked: gate == Gate::Password })
 }
 
 fn finish(scan: &mut Scan, category: Category, mut items: Vec<Item>) {
     if category.action() == Action::Delete {
-        // Never ticked: emptying what somebody else owns is not done from here.
-        items.iter_mut().filter(|i| i.locked).for_each(|i| i.selected = false);
+        // Emptying is never done with the administrator's rights.
+        let before = items.len();
+        items.retain(|i| !i.locked);
+        scan.left_in_bin += before - items.len();
     }
     items.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
     scan.categories.push(CategoryResult { category, items });
@@ -875,28 +870,33 @@ mod tests {
         assert_eq!(empty.tick(), Tick::None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn what_cannot_be_emptied_is_never_ticked_and_does_not_make_the_box_mixed() {
-        let mut bin = CategoryResult {
-            category: Category::Trash,
-            items: vec![item_of("mine", 1, true, false), item_of("theirs", 1, false, true)],
+    fn what_can_never_be_removed_is_not_offered_or_counted() {
+        use crate::cleaner::access::{Access, Reason};
+        use crate::cleaner::gate::tests::Vault;
+        let w = world("never");
+        make(&w, "Library/Caches/com.old.Cache/blob", 3);
+        make(&w, "Library/Caches/private-vault/blob", 3);
+        make(&w, "Library/Caches/CloudKit/blob", 3);
+        make(&w, "Library/Caches/FamilyCircle/blob", 3);
+        make(&w, "Library/Caches/familycircled/blob", 3);
+        let refused = make(&w, "Library/Caches/com.refused.App/blob", 3);
+        let installed = vec!["com.old.cache".to_owned(), "com.refused.app".to_owned()];
+        let ctx = Context { now: SystemTime::now(), running: &[], installed_ids: &installed };
+        let run = |policy: &Policy| {
+            scan_mac(policy, &w.tree.home(), Some(&w.tree.temp()), &ctx, &AtomicBool::new(false), &mut |_| {})
         };
-        assert_eq!(bin.tick(), Tick::All, "the one that cannot be ticked does not count");
-        bin.set_all(false);
-        bin.set_all(true);
-        assert!(bin.items[0].selected && !bin.items[1].selected);
-        assert_eq!(bin.selected_locked(), (0, 0), "emptying is never done with a password");
-        // In a category that goes to the Trash, a locked item can be ticked and counts.
-        let mut caches = CategoryResult {
-            category: Category::UserCaches,
-            items: vec![item_of("mine", 5, true, false), item_of("theirs", 7, true, true)],
-        };
-        assert_eq!(caches.selected_locked(), (1, 7));
-        caches.set_all(true);
-        assert!(caches.items[1].selected);
-        let scan = Scan { categories: vec![bin, caches], ..Scan::default() };
-        assert_eq!(scan.selected_locked(), (1, 7));
-        assert_eq!(scan.unremovable(), 1);
+        let base =
+            || Policy::mac(&w.tree.home(), Some(&w.tree.temp()), OWN).unwrap().with_disk(std::sync::Arc::new(Vault));
+        let s = run(&base());
+        assert_eq!(names(&s, Category::UserCaches), ["com.old.Cache", "com.refused.App"]);
+        assert!(s.skipped.inside && s.skipped.dirs.is_empty());
+        // Refused for good the last time (also with Full Disk Access): never offered again.
+        let memory = vec![(refused.parent().unwrap().to_path_buf(), Reason::SystemProtected)];
+        let s = run(&base().remembering(memory).with_access(Access::Granted));
+        assert_eq!(names(&s, Category::UserCaches), ["com.old.Cache"]);
+        assert_eq!(s.found_bytes(), s.categories[0].items[0].size);
     }
 
     #[cfg(unix)]
@@ -916,7 +916,7 @@ mod tests {
         let caches = s.categories.iter().find(|c| c.category == Category::UserCaches).unwrap();
         assert!(caches.items[0].locked && caches.items[0].selected, "ticked, and will ask for the password");
         let bin = s.categories.iter().find(|c| c.category == Category::Trash).unwrap();
-        assert!(bin.items[0].locked && !bin.items[0].selected, "never ticked in the Trash");
+        assert!(bin.items.is_empty() && s.left_in_bin == 1, "not listed or counted");
         assert_eq!(s.selected_locked().0, 1);
     }
 }

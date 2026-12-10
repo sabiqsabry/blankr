@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use blankr_core::permissions::{Help, Status};
+use blankr_core::permissions::Status;
 use blankr_core::theme::Appearance;
 use blankr_store::Sort;
 use blankr_ui::mac::{Backdrop, IconButton, Style, font, label, mtm, ns, rect, reduce_transparency};
@@ -54,7 +54,7 @@ const QUIT: isize = 12;
 const LOGIN_SETTINGS: isize = 13;
 const ACCESSIBILITY: isize = 14;
 const PRIVACY: isize = 15;
-const ALREADY_ON: isize = 18;
+const FIX_PERMISSION: isize = 18;
 const TRANSPARENCY: isize = 16;
 const THEME: isize = 17;
 const SIZE: isize = 20;
@@ -448,11 +448,7 @@ impl SettingsView {
         if waiting {
             let what = "Pasting needs the Accessibility permission. Until then, choosing only copies.";
             c.note(&Accessibility::explain(what), &orange);
-            if Accessibility::help() == Help::Allow {
-                c.buttons(&[(ACCESSIBILITY, "Open Accessibility Settings"), (ALREADY_ON, "It\u{2019}s already on")]);
-            } else {
-                c.buttons(&[(ACCESSIBILITY, "Open Accessibility Settings")]);
-            }
+            c.buttons(&[(ACCESSIBILITY, "Open Accessibility Settings"), (FIX_PERMISSION, "Fix Permission")]);
         }
 
         c.heading("Privacy");
@@ -580,7 +576,7 @@ impl SettingsView {
             QUIT => return app.quit(),
             LOGIN_SETTINGS => system::open_login_settings(),
             ACCESSIBILITY => Accessibility::open_settings(),
-            ALREADY_ON => Accessibility::say_already_on(),
+            FIX_PERMISSION => Accessibility::repair(),
             PRIVACY => system::open_privacy_settings(),
             _ => {}
         }

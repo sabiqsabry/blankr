@@ -15,10 +15,14 @@ pub struct Product {
     /// Its folder under Application Support or `%APPDATA%`, and its name in the list of
     /// programs that start at sign-in.
     pub folder: &'static str,
-    /// The panel's program as macOS lists it in privacy settings.
+    /// The name the system's permission lists show for the program. blankr.'s panel runs
+    /// under the app's own identity, so this is the product's name there.
     pub panel_program: &'static str,
     /// blankr.'s panel belongs to a text editor; buddi stands alone.
     pub has_editor: bool,
+    /// macOS: where inside the app the program that is its login item lives, for a panel
+    /// that cannot be that itself (it shares the app's identifier).
+    pub login_helper: Option<&'static str>,
     /// Whether the usual global shortcuts add Shift, so two products don't share them.
     pub shifted_shortcuts: bool,
     /// The other product, which may be installed alongside.
@@ -32,11 +36,15 @@ pub struct Companion {
     pub name: &'static str,
     /// Its identifier, as in [`Product::id`].
     pub id: &'static str,
-    /// The bundle identifier of its panel on macOS.
+    /// The identifier its panel has on macOS besides [`Companion::id`] (blankr.'s panel
+    /// used it up to 2.2.0).
     pub mac_panel: &'static str,
+    /// The file name of its panel's program on macOS, which tells it from an editor.
+    pub mac_program: &'static str,
 }
 
-/// The identifier of blankr.'s panel is the app's with this on the end.
+/// blankr.'s identifier with this on the end: the panel's up to 2.2.0, and now that of
+/// the small program that is its login item.
 pub const PANEL_SUFFIX: &str = ".panel";
 
 /// Always written in lowercase, with the full stop.
@@ -45,10 +53,11 @@ pub const BLANKR: Product = Product {
     id: "com.blankr.app",
     // As earlier versions spelled it, where existing notes and settings are.
     folder: "Blankr",
-    panel_program: "blankr. panel",
+    panel_program: "blankr.",
     has_editor: true,
+    login_helper: Some("Contents/Library/LoginItems/blankr. panel.app"),
     shifted_shortcuts: false,
-    companion: Companion { name: "buddi", id: "com.buddi.app", mac_panel: "com.buddi.app" },
+    companion: Companion { name: "buddi", id: "com.buddi.app", mac_panel: "com.buddi.app", mac_program: "buddi" },
     mark: &BLANKR_MARK,
 };
 
@@ -59,8 +68,14 @@ pub const BUDDI: Product = Product {
     folder: "buddi",
     panel_program: "buddi",
     has_editor: false,
+    login_helper: None,
     shifted_shortcuts: true,
-    companion: Companion { name: "blankr.", id: "com.blankr.app", mac_panel: "com.blankr.app.panel" },
+    companion: Companion {
+        name: "blankr.",
+        id: "com.blankr.app",
+        mac_panel: "com.blankr.app.panel",
+        mac_program: "blankr-panel",
+    },
     mark: &BUDDI_MARK,
 };
 

@@ -1,77 +1,22 @@
-//! Things the helper asks macOS for: opening at login, pasting into other apps, and
-//! opening the editor or System Settings. The Accessibility permission is in `permissions.rs`.
+//! Things the helper asks macOS for: opening the editor or System Settings, and the login
+//! item (in `login.rs`). Pasting is in `paste.rs`, the Accessibility permission in `permissions.rs`.
 
-use std::path::PathBuf;
-
-use blankr_ui::mac::ns;
+use blankr_ui::mac::{ns, running_programs};
 use blankr_ui::product;
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_app_kit::{NSBeep, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
-use objc2_foundation::{NSBundle, NSError, NSURL};
+use objc2_app_kit::{NSBeep, NSWorkspace};
+use objc2_foundation::NSURL;
 
-/// The V key on the ANSI layout.
-const KEY_V: u16 = 9;
+use super::login::outer_app;
+pub use super::login::{LoginState, login_state, set_open_at_login};
 
 /// Whether the other product's panel (Buddy's, or blankr.'s) is running.
 pub fn companion_running() -> bool {
-    let id = ns(product().companion.mac_panel);
-    NSRunningApplication::runningApplicationsWithBundleIdentifier(&id).count() > 0
+    let other = &product().companion;
+    !running_programs(&[other.id, other.mac_panel], other.mac_program).is_empty()
 }
 
 pub fn beep() {
     NSBeep();
-}
-
-// Open at login
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginState {
-    Off,
-    On,
-    /// Switched off by the user in System Settings, or waiting for approval there.
-    NeedsApproval,
-}
-
-/// The login item for this program. Loaded on demand; it is only used in settings.
-fn login_service() -> Option<Retained<AnyObject>> {
-    let framework = NSBundle::bundleWithPath(&ns("/System/Library/Frameworks/ServiceManagement.framework"))?;
-    // SAFETY: loading a system framework runs only Apple's initializers.
-    if !unsafe { framework.load() } {
-        return None;
-    }
-    let class = AnyClass::get(c"SMAppService")?;
-    // SAFETY: SMAppService.mainApp returns the service object for this bundle.
-    unsafe { msg_send![class, mainAppService] }
-}
-
-pub fn login_state() -> LoginState {
-    let Some(service) = login_service() else { return LoginState::Off };
-    // SAFETY: `status` is an NSInteger enum.
-    let status: isize = unsafe { msg_send![&*service, status] };
-    match status {
-        1 => LoginState::On,
-        2 => LoginState::NeedsApproval,
-        _ => LoginState::Off,
-    }
-}
-
-pub fn set_open_at_login(open: bool) -> Result<(), String> {
-    let service = login_service().ok_or("Login items are not available")?;
-    if !open && login_state() == LoginState::Off {
-        return Ok(());
-    }
-    // SAFETY: both methods take an error pointer and return success as a BOOL.
-    let result: Result<(), Retained<NSError>> = unsafe {
-        if open {
-            msg_send![&*service, registerAndReturnError: _]
-        } else {
-            msg_send![&*service, unregisterAndReturnError: _]
-        }
-    };
-    result.map_err(|e| e.localizedDescription().to_string())
 }
 
 pub fn open_screen_recording_settings() {
@@ -84,17 +29,6 @@ pub fn open_microphone_settings() {
 
 pub fn open_login_settings() {
     open_settings("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");
-}
-
-// Pasting
-
-/// Presses ⌘V in whichever app has the keyboard.
-pub fn paste() {
-    for down in [true, false] {
-        let event = CGEvent::new_keyboard_event(None, KEY_V, down);
-        CGEvent::set_flags(event.as_deref(), CGEventFlags::MaskCommand);
-        CGEvent::post(CGEventTapLocation::SessionEventTap, event.as_deref());
-    }
 }
 
 // Opening things
@@ -120,14 +54,10 @@ pub fn open_full_disk_access() {
     }
 }
 
-/// The editor is the app this helper lives inside.
+/// The editor is the app this helper lives inside. `open` brings forward a running editor
+/// and starts one otherwise; asking LaunchServices directly would answer with this panel,
+/// which has the editor's identifier.
 pub fn open_editor() {
-    let helper = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
-    // <app>/Contents/Library/LoginItems/blankr. panel.app
-    let Some(app) = helper.ancestors().nth(4).filter(|p| p.extension().is_some_and(|e| e == "app")) else {
-        return beep();
-    };
-    let url = NSURL::fileURLWithPath_isDirectory(&ns(&app.to_string_lossy()), true);
-    let configuration = NSWorkspaceOpenConfiguration::configuration();
-    NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(&url, &configuration, None);
+    let Some(app) = outer_app() else { return beep() };
+    std::thread::spawn(move || std::process::Command::new("/usr/bin/open").arg(app).status());
 }

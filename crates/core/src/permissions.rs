@@ -37,10 +37,21 @@ pub enum Help {
     Stale,
 }
 
-/// `already_on` is the person saying the switch is on in System Settings.
-pub fn help(memory: &Memory, identity: &str, already_on: bool) -> Help {
+/// Stale is suspected when macOS said yes before to something with another identity.
+pub fn help(memory: &Memory, identity: &str) -> Help {
     let changed_since_granted = memory.granted.as_deref().is_some_and(|granted| granted != identity);
-    if already_on || changed_since_granted { Help::Stale } else { Help::Allow }
+    if changed_since_granted { Help::Stale } else { Help::Allow }
+}
+
+/// What `tccutil` is run with to forget one program's Accessibility entry, for the "Fix
+/// Permission" button. `None` for anything that is not plainly an identifier of our own
+/// kind: without an identifier `tccutil` resets every program on the Mac.
+pub fn reset_arguments(id: &str) -> Option<[&str; 3]> {
+    let plain = id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    let parts = id.split('.').filter(|part| !part.is_empty() && !part.starts_with('-')).count();
+    let whole = parts >= 3 && parts == id.split('.').count();
+    let apple = id.to_ascii_lowercase().starts_with("com.apple.");
+    (plain && whole && !apple).then_some(["reset", "Accessibility", id])
 }
 
 /// Keeps the last answer and who is waiting for it, to decide when checking is worth doing.
@@ -93,7 +104,7 @@ mod tests {
 
     #[test]
     fn fixed_identity_is_asked_once_for_ever() {
-        let fixed = "identifier \"com.blankr.app.panel\" and certificate leaf = H\"cc\"";
+        let fixed = "identifier \"com.blankr.app\" and certificate leaf = H\"cc\"";
         let memory = Memory { asked: Some(fixed.to_owned()), granted: None };
         assert!(!may_ask(&memory, fixed));
     }
@@ -101,18 +112,23 @@ mod tests {
     #[test]
     fn stale_entry_is_noticed_from_the_saved_identity() {
         let memory = Memory { asked: None, granted: Some(A.to_owned()) };
-        assert_eq!(help(&memory, B, false), Help::Stale);
+        assert_eq!(help(&memory, B), Help::Stale);
         // Same build, not trusted: it was switched off on purpose.
-        assert_eq!(help(&memory, A, false), Help::Allow);
+        assert_eq!(help(&memory, A), Help::Allow);
         // Never granted before: nothing to suspect.
-        assert_eq!(help(&Memory::default(), A, false), Help::Allow);
+        assert_eq!(help(&Memory::default(), A), Help::Allow);
     }
 
     #[test]
-    fn saying_it_is_already_on_means_stale() {
-        assert_eq!(help(&Memory::default(), A, true), Help::Stale);
-        let memory = Memory { asked: None, granted: Some(A.to_owned()) };
-        assert_eq!(help(&memory, A, true), Help::Stale);
+    fn only_a_single_program_of_ours_is_ever_reset() {
+        assert_eq!(reset_arguments("com.blankr.app"), Some(["reset", "Accessibility", "com.blankr.app"]));
+        assert!(reset_arguments("com.buddi.app").is_some());
+        assert!(reset_arguments("com.blankr.app.panel").is_some());
+        let refused =
+            ["", " ", ".", "com", "com.blankr", "com..app", "com.blankr.", "-com.a.b", "com.-a.b", "com.a b.c"];
+        for id in refused.into_iter().chain(["com.apple.Terminal", "Com.Apple.finder", "com.a.b;rm", "com.a.*"]) {
+            assert_eq!(reset_arguments(id), None, "{id:?}");
+        }
     }
 
     #[test]

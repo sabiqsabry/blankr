@@ -34,6 +34,7 @@ use super::indicator::Indicator;
 use super::monitor::MonitorView;
 use super::notes::NotesView;
 use super::other::OtherView;
+use super::paste::{self, PasteProblem};
 use super::recorder::{self, RecorderView};
 use super::settings::SettingsView;
 use super::system;
@@ -188,6 +189,8 @@ pub struct App {
     problems: RefCell<Vec<(Shortcut, Problem)>>,
     recording: Cell<Option<Shortcut>>,
     ignore_next: Cell<bool>,
+    /// Why the last pick was copied but not pasted.
+    paste_problem: Cell<Option<PasteProblem>>,
     /// A file chooser is open, so the panel's keyboard commands are off.
     modal: Cell<bool>,
     /// When the panel may close by itself: see `dismissal`.
@@ -281,6 +284,7 @@ impl App {
             problems: RefCell::default(),
             recording: Cell::new(None),
             ignore_next: Cell::new(false),
+            paste_problem: Cell::new(None),
             modal: Cell::new(false),
             guard: Cell::new(Guard::new()),
             tools: tools::all(),
@@ -299,7 +303,7 @@ impl App {
         self.prefs.set_string(keys::PANEL_VERSION, VERSION);
         use_look(self.look());
         tray::add(self.hub, self.tray_tip(), self.tray_mark(), 10);
-        system::follow_foreground();
+        paste::follow_foreground();
         // SAFETY: asking to hear when the screen locks, for this window.
         unsafe {
             let _ = WTSRegisterSessionNotification(self.hub, NOTIFY_FOR_THIS_SESSION);
@@ -796,33 +800,51 @@ impl App {
             return beep();
         }
         let _ = self.history.borrow().touch(id, now());
-        self.refresh_history();
+        self.paste_problem.set(None);
         let paste = match choice {
             Choice::Standard => self.settings().paste_automatically,
             Choice::Copy => false,
             Choice::Paste | Choice::PastePlain => true,
         };
-        let target = if paste { system::paste_target() } else { Ok(None) };
-        if let Some(ui) = self.ui.get() {
-            ui.history.say(match target {
-                Ok(Some(_)) => "Pasted",
-                Ok(None) => "Copied",
-                Err(blocked) => blocked.short(),
-            });
+        if !paste {
+            self.refresh_history();
+            if let Some(ui) = self.ui.get() {
+                ui.history.say("Copied");
+            }
+            return;
         }
-        if let Ok(Some(target)) = target {
-            // The panel stays open; the program you were in takes the keyboard back.
-            system::bring_forward(target);
-            after(0.15, || {
-                if let Err(blocked) = system::paste() {
+        match paste::target() {
+            Ok(target) => {
+                // The order matters: only the program in front may hand the front on.
+                paste::bring_forward(target);
+                self.close(Closed::Pasting);
+                paste::send(target, |problem| {
                     super::with(|app| {
-                        if let Some(ui) = app.ui.get() {
-                            ui.history.say(blocked.short());
-                        }
+                        app.show(Page::Clipboard);
+                        app.show_paste_problem(problem);
                     });
-                }
-            });
+                });
+            }
+            // Said while the panel is still there to say it.
+            Err(problem) => self.show_paste_problem(problem),
         }
+    }
+
+    fn show_paste_problem(&self, problem: PasteProblem) {
+        beep();
+        self.paste_problem.set(Some(problem));
+        self.refresh_history();
+        // A few words where the count is, too, when Windows is what refused.
+        if let PasteProblem::Blocked(blocked) = problem
+            && let Some(ui) = self.ui.get()
+        {
+            ui.history.say(blocked.short());
+        }
+    }
+
+    /// Why the last pick was only copied, if the Clipboard tab should still say so.
+    pub fn paste_problem(&self) -> Option<PasteProblem> {
+        self.paste_problem.get()
     }
 
     pub fn delete_item(&self, id: i64) {
@@ -1406,6 +1428,9 @@ impl App {
     }
 
     pub fn show(&self, page: Page) {
+        // Whoever is in front now is where a pick should go.
+        paste::remember();
+        paste::cancel();
         let ui = self.ui();
         let was_visible = ui.window.visible();
         self.switch_to(page);
@@ -1526,6 +1551,8 @@ impl App {
         }
         self.guarded(|g| g.hidden(dismissal::now(), how));
         self.stop_recording();
+        // Why a paste failed is old news next time.
+        self.paste_problem.set(None);
         ui.notes.flush(&self.notes);
         ui.window.hide();
         self.update_meter();

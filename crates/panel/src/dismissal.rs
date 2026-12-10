@@ -53,6 +53,8 @@ pub enum Closed {
     Asked,
     /// By clicking elsewhere or switching away.
     Left,
+    /// By choosing a history entry to paste into the program that was in use.
+    Pasting,
 }
 
 /// What a press of the icon or shortcut should do.
@@ -223,6 +225,13 @@ mod tests {
         assert_eq!(guard.toggle(false, true, 5.0 + REOPEN_GUARD + 0.01), Toggle::Show);
         // A shortcut is a deliberate press, not that click.
         assert_eq!(guard.toggle(false, false, 5.1), Toggle::Show);
+    }
+
+    #[test]
+    fn after_a_paste_it_opens_again_at_once() {
+        let mut guard = Guard::new();
+        guard.hidden(5.0, Closed::Pasting);
+        assert_eq!(guard.toggle(false, true, 5.05), Toggle::Show);
     }
 
     #[test]

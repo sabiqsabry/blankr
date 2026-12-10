@@ -129,7 +129,8 @@ pub fn run(policy: &Policy, requests: &[Request], remover: &dyn Remover, cancel:
                 continue;
             }
             Err(refusal) => {
-                fail(&mut outcome, for_action(reason_for(refusal), request.action));
+                let reason = policy.refine(&request.path, reason_for(refusal));
+                fail(&mut outcome, for_action(reason, request.action));
                 continue;
             }
         }
@@ -138,6 +139,11 @@ pub fn run(policy: &Policy, requests: &[Request], remover: &dyn Remover, cancel:
             Action::Delete => delete(&request.path),
         };
         match result {
+            // The disk is believed, not the call.
+            Ok(()) if fs::symlink_metadata(&request.path).is_ok() => {
+                let reason = Reason::Other("It is still there. The system did not say why.".to_owned());
+                fail(&mut outcome, reason);
+            }
             Ok(()) => {
                 outcome.done.push(Done { path: request.path.clone(), size: request.size, action: request.action })
             }
@@ -360,8 +366,9 @@ mod tests {
         let o = go(RemoveError::with_errno(Some(1), "Operation not permitted"), &container);
         assert_eq!(o.failed[0].reason, Reason::Privacy);
         assert_eq!((o.failed[0].size, o.failed[0].action), (1000, Action::Trash));
+        // The user's own folder with nothing in the way: the password is not offered.
         let o = go(RemoveError::with_errno(Some(13), "Permission denied"), &cache);
-        assert_eq!(o.failed[0].reason, Reason::NeedsAdmin);
+        assert!(matches!(o.failed[0].reason, Reason::Other(_)));
         let o = go(RemoveError::with_errno(Some(16), "Resource busy"), &cache);
         assert_eq!(o.failed[0].reason, Reason::InUse);
         let o = go(RemoveError::new("The disk is on fire."), &cache);

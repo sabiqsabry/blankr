@@ -144,6 +144,60 @@ impl Bar {
     }
 }
 
+pub struct SegmentsIvars {
+    /// Each part's share of the whole, and its colour.
+    parts: RefCell<Vec<(f64, Retained<NSColor>)>>,
+}
+
+define_class!(
+    // SAFETY: NSView allows subclassing; this subclass has no Drop.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BlankrCleanerSegments"]
+    #[ivars = SegmentsIvars]
+    pub struct Segments;
+
+    impl Segments {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let bounds = self.bounds();
+            let (width, height) = (bounds.size.width, bounds.size.height);
+            let radius = height / 2.0;
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).addClip();
+            NSColor::labelColor().colorWithAlphaComponent(0.10).setFill();
+            NSBezierPath::fillRect(bounds);
+            let mut x = 0.0;
+            for (share, tint) in self.ivars().parts.borrow().iter().filter(|(share, _)| *share > 0.0) {
+                let part = (width * share).max(3.0);
+                tint.setFill();
+                NSBezierPath::fillRect(rect(x, 0.0, part, height));
+                // A hair of space between the parts.
+                x += part + 1.0;
+            }
+        }
+    }
+);
+
+impl Segments {
+    /// One bar for the whole, in coloured parts: what is ticked, by category.
+    pub fn new() -> Retained<Segments> {
+        let this = Segments::alloc(blankr_ui::mac::mtm()).set_ivars(SegmentsIvars { parts: RefCell::new(Vec::new()) });
+        // SAFETY: NSView's designated initializer.
+        let this: Retained<Segments> = unsafe { msg_send![super(this), initWithFrame: rect(0.0, 0.0, 100.0, 6.0)] };
+        this
+    }
+
+    pub fn set(&self, parts: Vec<(f64, Retained<NSColor>)>) {
+        *self.ivars().parts.borrow_mut() = parts;
+        self.setNeedsDisplay(true);
+    }
+}
+
 /// What a category looks like: its symbol and its colour.
 pub struct Look {
     pub symbol: &'static str,

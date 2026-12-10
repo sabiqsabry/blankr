@@ -21,7 +21,7 @@ PANEL=
 trap '[[ -z $PANEL ]] || kill $PANEL 2>/dev/null || true' EXIT
 start_panel() {
   CFFIXED_USER_HOME="$WORK/home" BLANKR_TEST_PASTEBOARD=blankr-test-board \
-    "dist/blankr.app/Contents/Library/LoginItems/blankr. panel.app/Contents/MacOS/blankr-panel" --show recorder \
+    "dist/blankr.app/Contents/Helpers/blankr.app/Contents/MacOS/blankr-panel" --show recorder \
     >>"$OUT/panel.txt" 2>&1 &
   PANEL=$!
   sleep 5

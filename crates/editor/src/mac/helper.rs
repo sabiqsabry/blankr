@@ -4,12 +4,16 @@
 use std::path::PathBuf;
 
 use blankr_core::VERSION;
-use blankr_ui::mac::{Prefs, after, app_id, ns, post};
+use blankr_ui::mac::{Prefs, after, app_id, ns, post, running_programs};
 use blankr_ui::{PANEL_SUFFIX, keys, messages};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_app_kit::{NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSURL};
 
-const BUNDLE: &str = "Contents/Library/LoginItems/blankr. panel.app";
+/// The panel is an app inside the app. It has the same identifier as the editor, so that
+/// macOS knows one program, "blankr.", whichever of the two asks for a permission.
+const BUNDLE: &str = "Contents/Helpers/blankr.app";
+/// The file name of the panel's program.
+const PROGRAM: &str = "blankr-panel";
 
 /// Environment settings that automated tests rely on; none in a release build.
 const TEST_SETUP: &[&str] = if cfg!(feature = "test-hooks") {
@@ -24,8 +28,9 @@ fn bundle() -> Option<PathBuf> {
 }
 
 fn running() -> bool {
-    let id = ns(&format!("{}{PANEL_SUFFIX}", app_id()));
-    NSRunningApplication::runningApplicationsWithBundleIdentifier(&id).count() > 0
+    let app = app_id();
+    // The second identifier is the one a panel from an older version still runs under.
+    !running_programs(&[&app, &format!("{app}{PANEL_SUFFIX}")], PROGRAM).is_empty()
 }
 
 /// Starts the helper without bringing it forward. `show` opens its panel as it starts.
@@ -34,6 +39,8 @@ fn launch(show: Option<&str>) {
     let url = NSURL::fileURLWithPath_isDirectory(&ns(&path.to_string_lossy()), true);
     let configuration = NSWorkspaceOpenConfiguration::configuration();
     configuration.setActivates(false);
+    // Otherwise LaunchServices would answer with the editor, which has the same identifier.
+    configuration.setCreatesNewApplicationInstance(true);
     configuration.setAddsToRecentItems(false);
     // A test copy running in a scratch home hands that setup to its helper.
     let handed_on: Vec<_> =

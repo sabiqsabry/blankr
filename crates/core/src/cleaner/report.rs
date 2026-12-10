@@ -101,13 +101,11 @@ pub fn confirm_clutter(scan: &Scan, bin: &str) -> (String, String) {
             plural(locked, "item", "items")
         ));
     }
-    let stuck = scan.unremovable();
-    if stuck > 0 {
+    let stuck = scan.left_in_bin;
+    if stuck > 0 && totals.delete_count > 0 {
         text.push_str(&format!(
-            "\n\n{} in the {bin} belong{} to another user and {} not ticked. Finder can empty {} and ask for your password.",
+            "\n\n{} in the {bin} can't be emptied from here and will stay. Finder can empty {}.",
             plural(stuck, "item", "items"),
-            if stuck == 1 { "s" } else { "" },
-            if stuck == 1 { "is" } else { "are" },
             if stuck == 1 { "it" } else { "them" },
         ));
     }
@@ -221,7 +219,7 @@ pub fn advice(failures: &[Failure], os: Os, program: &str) -> (Vec<String>, Vec<
             fix: Fix::FullDiskAccess,
             count: privacy,
             why: format!(
-                "macOS keeps {} private, and only an app with Full Disk Access may remove them. This is for {program}.",
+                "macOS keeps {} private. A password does not help; Full Disk Access for {program} does.",
                 if privacy == 1 { "1 of these".to_owned() } else { format!("{privacy} of these") }
             ),
         });
@@ -232,8 +230,8 @@ pub fn advice(failures: &[Failure], os: Os, program: &str) -> (Vec<String>, Vec<
             fix: Fix::AppManagement,
             count: apps,
             why: format!(
-                "macOS only lets an app you allow change other developers' apps, even with your password. {} of these. Turn on App Management for {program} in System Settings > Privacy & Security, then try again.",
-                if apps == 1 { "1".to_owned() } else { apps.to_string() }
+                "macOS blocked {}. Turn on App Management for {program} in Privacy & Security, then try again. Already on? Drag the app to the Trash in Finder.",
+                if apps == 1 { "1 app".to_owned() } else { format!("{apps} apps") }
             ),
         });
     }
@@ -340,6 +338,7 @@ mod tests {
             size,
             selected,
             locked: false,
+            private: false,
         }
     }
 
@@ -406,7 +405,7 @@ mod tests {
     }
 
     fn say(o: &Outcome, requested: usize) -> Summary {
-        summarize(o, requested, "Trash", Os::Mac, "blankr. panel", &[])
+        summarize(o, requested, "Trash", Os::Mac, "blankr.", &[])
     }
 
     #[test]
@@ -518,7 +517,7 @@ mod tests {
         assert_eq!(s.fixes.len(), 1);
         assert_eq!(s.fixes[0].fix, Fix::FullDiskAccess);
         assert_eq!(s.fixes[0].count, 2);
-        assert!(s.fixes[0].why.contains("blankr. panel") && s.fixes[0].why.contains("2 of these"));
+        assert!(s.fixes[0].why.contains("blankr.") && s.fixes[0].why.contains("2 of these"));
         o.failed.push(fail("e", Reason::NeedsAdmin));
         o.failed.push(fail("f", Reason::SystemProtected));
         let s = say(&o, 6);

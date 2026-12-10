@@ -40,7 +40,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::access::{Facts, Reason, facts_for, is_app_bundle, is_os_protected, is_privacy_protected, is_user_locked};
+use super::access::{Facts, Reason, is_app_bundle, is_os_protected, is_privacy_protected, is_user_locked};
 use super::remove::{Done, Failure, Outcome, reason_for};
 use super::safety::{Action, Policy};
 
@@ -220,7 +220,7 @@ item() {
   case $name in ''|.*) refuse name "Its name is not one that may be removed."; return ;; esac
   lname=$(printf '%s' "$name" | tr 'A-Z' 'a-z')
   case $lname in
-    *com.apple.*|documents|desktop|downloads|movies|music|pictures|public|library|applications|keychains|mail|messages|photos|addressbook|safari|caches|logs|preferences|application\ support|containers|group\ containers)
+    *com.apple.*|documents|desktop|downloads|movies|music|pictures|public|library|applications|keychains|mail|messages|photos|addressbook|safari|caches|logs|preferences|application\ support|containers|group\ containers|cloudkit|familycircle|familycircled|geoservices|passkit)
       refuse name "It is a system item or a place where you keep things."; return ;;
   esac
   case $parent in
@@ -565,7 +565,8 @@ pub fn app_is_running(_bundle: &Path) -> bool {
 }
 
 /// The reason for an item that is still there after the elevated step, from what the script
-/// said and what the disk says (`facts`: flags, the macOS privacy mark). Never a success.
+/// said and what the disk says (`facts`: flags, Full Disk Access). Never a success, and never
+/// "needs your password" again: what the password could not do is remembered as what it is.
 pub fn reason_after_password(home: &Path, path: &Path, verdict: &Verdict, facts: &Facts) -> Reason {
     if is_os_protected(facts.flags) {
         return Reason::SystemProtected;
@@ -573,54 +574,39 @@ pub fn reason_after_password(home: &Path, path: &Path, verdict: &Verdict, facts:
     if is_user_locked(facts.flags) {
         return Reason::Locked;
     }
+    let other_disk =
+        || Reason::Kept("It is on another disk than the Trash. Move it to the Trash in Finder.".to_owned());
     match verdict {
         Verdict::Moved { .. } => Reason::Other("The system said it was moved, but it is still there.".to_owned()),
         Verdict::Gone => Reason::Gone,
-        Verdict::Unreported => Reason::Other("It could not be removed, even with your password.".to_owned()),
+        Verdict::Unreported => Reason::Other("It could not be removed, and macOS did not say why.".to_owned()),
         Verdict::Refused { code, text } => match code.as_str() {
             "protected" => Reason::SystemProtected,
             "locked" => Reason::Locked,
             "taken" => Reason::Other("Its name in the Trash was taken just then. Try again.".to_owned()),
-            "disk" => Reason::Other("It is on another disk than the Trash. Move it to the Trash in Finder.".to_owned()),
-            _ if text.trim().is_empty() => {
-                Reason::Other("It could not be removed, even with your password.".to_owned())
-            }
+            "disk" => other_disk(),
+            "request" | "" => Reason::Other(if text.trim().is_empty() {
+                "It could not be removed, even with your password.".to_owned()
+            } else {
+                text.trim().to_owned()
+            }),
             _ => Reason::Kept(text.trim().to_owned()),
         },
         Verdict::Failed { code, text, acl } => match code.as_str() {
-            "eperm" => {
-                if *acl {
-                    Reason::Other(
-                        "An access rule (ACL) on it or its folder forbids removing it, even with your password."
-                            .to_owned(),
-                    )
-                } else if is_privacy_protected(path, home) || facts.macl {
-                    Reason::Privacy
-                } else if is_app_bundle(path, home) {
-                    Reason::AppManagement
-                } else {
-                    // Root, no flag, no access rule: what is left is macOS privacy protection.
-                    Reason::Privacy
-                }
-            }
-            "eacces" => Reason::Other(
-                "macOS said permission denied even with your password (an access rule or a read-only place)."
-                    .to_owned(),
+            "eperm" | "eacces" if *acl => Reason::Kept(
+                "An access rule on it or its folder forbids removing it, even with your password.".to_owned(),
             ),
+            // Root, no flag, no access rule: what is left is macOS privacy protection.
+            "eperm" if is_app_bundle(path, home) && !is_privacy_protected(path, home) => Reason::AppManagement,
+            "eperm" if facts.full_access => Reason::SystemProtected,
+            "eperm" => Reason::Privacy,
+            "eacces" => Reason::Kept("macOS said no, even with your password. Remove it in Finder.".to_owned()),
             "ebusy" => Reason::InUse,
             "erofs" => Reason::ReadOnly,
-            "exdev" => {
-                Reason::Other("It is on another disk than the Trash. Move it to the Trash in Finder.".to_owned())
-            }
+            "exdev" => other_disk(),
             "enoent" => Reason::Gone,
-            _ => {
-                let text = text.trim();
-                if text.is_empty() || text.starts_with("mv:") {
-                    Reason::Other("It could not be moved, even with your password.".to_owned())
-                } else {
-                    Reason::Other(text.to_owned())
-                }
-            }
+            "skipped" => Reason::Other(text.trim().to_owned()),
+            _ => Reason::Kept("It could not be moved, even with your password. Remove it in Finder.".to_owned()),
         },
     }
 }
@@ -642,6 +628,13 @@ pub fn escalate(
     // The last look, immediately before asking.
     let mut approved: Vec<(Failure, bool)> = Vec::new();
     for mut failure in candidates {
+        // Never a password prompt for something a password cannot change.
+        let reason = policy.refine(&failure.path, Reason::NeedsAdmin);
+        if reason != Reason::NeedsAdmin {
+            failure.reason = reason;
+            outcome.failed.push(failure);
+            continue;
+        }
         match policy.authorize_elevated(&failure.path) {
             Ok(()) => approved.push((failure, false)),
             Err(super::safety::Refusal::Gone) => outcome.gone.push(failure.path),
@@ -699,7 +692,7 @@ pub(crate) fn send(
                     .find(|r| r.path == failure.path)
                     .map(|r| r.verdict.clone())
                     .unwrap_or(Verdict::Unreported);
-                let facts = facts_for(&failure.path, None, "", None);
+                let facts = policy.facts(&failure.path, None, "");
                 reason_after_password(policy.home(), &failure.path, &verdict, &facts)
             }
             Err(ElevationError::Declined) => failure.reason.clone(),
@@ -907,8 +900,11 @@ mod tests {
         assert_eq!(after("/Library/Application Support/Foo", eperm(false), plain()), Reason::Privacy);
         // An access rule is not privacy protection.
         assert!(
-            matches!(after("/Library/Caches/x", eperm(true), plain()), Reason::Other(m) if m.contains("access rule"))
+            matches!(after("/Library/Caches/x", eperm(true), plain()), Reason::Kept(m) if m.contains("access rule"))
         );
+        // With Full Disk Access already on, nothing is left to try.
+        let granted = Facts { full_access: true, ..plain() };
+        assert_eq!(after("/Library/Application Support/Foo", eperm(false), granted), Reason::SystemProtected);
         // Flags decide before anything else.
         assert_eq!(
             after("/Library/Caches/x", eperm(false), Facts { flags: SF_NOUNLINK, ..plain() }),
@@ -927,23 +923,23 @@ mod tests {
             matches!(after("/Library/Caches/x", refused("taken", "t"), plain()), Reason::Other(m) if m.contains("Try again"))
         );
         assert!(
-            matches!(after("/Library/Caches/x", refused("disk", "t"), plain()), Reason::Other(m) if m.contains("Finder"))
+            matches!(after("/Library/Caches/x", refused("disk", "t"), plain()), Reason::Kept(m) if m.contains("Finder"))
         );
         // Other system answers.
         let failed = |code: &str, text: &str| Verdict::Failed { code: code.into(), text: text.into(), acl: false };
         assert_eq!(after("/Library/Caches/x", failed("ebusy", "Resource busy"), plain()), Reason::InUse);
         assert_eq!(after("/Library/Caches/x", failed("erofs", "Read-only file system"), plain()), Reason::ReadOnly);
         assert!(
-            matches!(after("/Library/Caches/x", failed("eacces", "Permission denied"), plain()), Reason::Other(m) if m.contains("even with your password"))
+            matches!(after("/Library/Caches/x", failed("eacces", "Permission denied"), plain()), Reason::Kept(m) if m.contains("even with your password"))
         );
         assert!(
-            matches!(after("/Library/Caches/x", failed("exdev", "x"), plain()), Reason::Other(m) if m.contains("another disk"))
+            matches!(after("/Library/Caches/x", failed("exdev", "x"), plain()), Reason::Kept(m) if m.contains("another disk"))
         );
         assert!(
             matches!(after("/Library/Caches/x", failed("skipped", "mv said it was done, but the item is not in the Trash."), plain()), Reason::Other(m) if m.contains("not in the Trash"))
         );
         assert!(
-            matches!(after("/Library/Caches/x", failed("other", "mv: weird"), plain()), Reason::Other(m) if m.contains("even with your password"))
+            matches!(after("/Library/Caches/x", failed("other", "mv: weird"), plain()), Reason::Kept(m) if m.contains("even with your password"))
         );
         assert!(matches!(after("/Library/Caches/x", Verdict::Unreported, plain()), Reason::Other(_)));
         assert!(
@@ -1181,7 +1177,7 @@ mod tests {
                 verdict: Verdict::Failed { code: said[3].clone(), text: said[4].clone(), acl: true },
             };
             let reason = reason_after_password(&tree.home(), &item, &report.verdict, &Facts::default());
-            assert!(matches!(reason, Reason::Other(m) if m.contains("access rule")));
+            assert!(matches!(reason, Reason::Kept(m) if m.contains("access rule")));
         }
 
         #[test]
@@ -1432,7 +1428,14 @@ mod tests {
             let link = tree.home().join("Library/Caches/com.foo.Link");
             symlink(target.parent().unwrap(), &link).unwrap();
             let real = tree.home_file("Library/Caches/com.foo.Real/x", b"x").parent().unwrap().to_path_buf();
-            let mut outcome = failed_outcome(&p, &[link.clone(), real.clone()]);
+            let mut outcome = failed_outcome(&p, std::slice::from_ref(&real));
+            // A link that claims to need the password.
+            outcome.failed.push(Failure {
+                path: link.clone(),
+                reason: Reason::NeedsAdmin,
+                size: 1,
+                action: Action::Trash,
+            });
             // Something the gate would never allow, slipped into the list.
             outcome.failed.push(Failure {
                 path: tree.home().join("Documents"),
@@ -1453,7 +1456,7 @@ mod tests {
             assert_eq!(sent[0], vec![real.clone()], "only the real folder, nothing else");
             assert!(target.exists() && link.exists());
             assert_eq!(outcome.failed.len(), 3);
-            assert!(outcome.failed.iter().any(|x| x.path == link && matches!(x.reason, Reason::Kept(_))));
+            assert!(outcome.failed.iter().any(|x| x.path == link && x.reason == Reason::SystemProtected));
         }
 
         #[test]

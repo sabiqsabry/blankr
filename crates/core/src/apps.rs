@@ -264,97 +264,118 @@ pub fn release(list: &mut Vec<String>, id: &str) -> bool {
 
 // Quit Apps on Close
 //
-// Two tiers, chosen on every check by whether the Accessibility permission works:
+// What the window server says about each window is enough to know whether an app still has
+// one: it is shown, ordered in on a desktop that is not in view, minimised, or hidden along
+// with its app. Anything else is a window the app closed or ordered out and merely holds on
+// to, which many apps do for good (every Qt app, for one), so it does not count. None of
+// this needs a permission. Where Accessibility works it is a second opinion before the
+// quit, and settles the windows the window server cannot (older macOS).
 //
-// * `Trust::Full`: an app with no windows for `CHECKS` checks is asked through the
-//   Accessibility interface, which knows exactly which windows are real, and is quit only if
-//   that agrees.
-// * `Trust::Basic`: no permission, so only the window server's public data and the app's own
-//   state are available. The same decision is made much more strictly (see `Seen::present`
-//   and `BASIC_CHECKS`), and an app that does not leave is not asked again and again.
-//
-// In both, an app is watched only after it has shown a window, is never hidden, still
-// starting, excluded or protected, and is asked with a normal quit, never forced.
-
-/// An app seen on one check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Seen {
-    pub pid: u32,
-    /// Bundle id (macOS) or program name (Windows).
-    pub id: String,
-    /// Windows that look like ones a person opened (see [`is_window`]), counted over the
-    /// whole app: its helper processes and other desktops included, minimised ones not
-    /// (those are in `present`).
-    pub windows: u32,
-    /// Everything `windows` counts plus windows that are not on screen but that the window
-    /// server still keeps on a desktop: minimised windows, and windows an app closed but
-    /// kept. Used only without the Accessibility permission, where "not on screen" cannot
-    /// be told from "minimised".
-    pub present: u32,
-    /// Windows above the normal layer that are on screen or on a desktop: the questions an
-    /// app asks (save, quit?, errors) and floating panels.
-    pub dialogs: u32,
-    /// It has an item in the menu bar or tray. Only reported: such an app quits like any
-    /// other, and the person excludes the ones that should stay.
-    pub status_item: bool,
-    /// Hidden (⌘H): its windows are out of sight on purpose.
-    pub hidden: bool,
-    /// The app has finished starting.
-    pub launched: bool,
-}
-
-/// The window layer of menu bar items.
-pub const STATUS_LAYER: i64 = 25;
+// An app is quit only after a window of it was seen and then none for a few checks, with a
+// normal quit, never forced. Nothing here exempts an app for good: one that stays after
+// being asked is asked again only after it has had a window open again.
 
 /// Smaller than this either way is a helper, a tooltip or a menu bar strip, not a window.
 pub const SMALLEST_WINDOW: f64 = 100.0;
 
-/// Whether a window from the system's full list is one a person could have opened. The
-/// list holds many more: strips the size of the menu bar, 64-point helpers, invisible
-/// windows and everything above layer 0 (menus, tooltips, the Dock, menu bar items).
-pub fn is_window(layer: i64, alpha: f64, width: f64, height: f64) -> bool {
-    layer == 0 && alpha > 0.0 && width >= SMALLEST_WINDOW && height >= SMALLEST_WINDOW
+/// One window as the window server describes it. `None` means it would not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ServerWindow {
+    /// 0 is an ordinary window; above it are panels, alerts and menus.
+    pub layer: i64,
+    pub alpha: f64,
+    pub width: f64,
+    pub height: f64,
+    pub on_screen: bool,
+    /// Placed in a desktop's window order, whether or not that desktop is in view. A window
+    /// that was closed or ordered out is not; one on another desktop is.
+    pub ordered_in: Option<bool>,
+    pub minimized: Option<bool>,
+    /// Put out of sight by hiding its app, so it comes back with it.
+    pub hidden_with_app: Option<bool>,
+    /// Assigned to some desktop at all.
+    pub on_a_desktop: Option<bool>,
 }
 
-/// A sizeable window above the normal layer but below menu bar items: an alert, a
-/// floating panel. Whether it is really open is up to the caller (on screen or on a desktop).
-pub fn is_dialog(layer: i64, alpha: f64, width: f64, height: f64) -> bool {
-    (1..STATUS_LAYER).contains(&layer) && alpha > 0.0 && width >= SMALLEST_WINDOW && height >= SMALLEST_WINDOW
+/// An app's windows, sorted by why they do or do not keep it open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Ordinary windows on screen.
+    pub shown: u32,
+    /// Ordinary windows on a desktop that is not in view (full-screen ones too).
+    pub elsewhere: u32,
+    pub minimized: u32,
+    /// Hidden together with the app (⌘H).
+    pub hidden: u32,
+    /// Alerts and panels above the normal layer. They keep the app, but are not "a window
+    /// the person opened".
+    pub above: u32,
+    /// Out of sight, and the window server would not say why.
+    pub unsure: u32,
+    /// Closed or ordered out, but still held by the app. These do not keep it open.
+    pub leftover: u32,
 }
 
-/// One window as the Accessibility interface lists it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct AxWindow {
-    /// "AXStandardWindow", "AXDialog", "AXDesktop" and so on.
-    pub subrole: String,
-    pub minimized: bool,
-    /// Width and height, when the app says.
-    pub size: Option<(f64, f64)>,
-}
+impl Held {
+    pub fn add(&mut self, w: &ServerWindow) {
+        if w.alpha <= 0.0 || w.width < SMALLEST_WINDOW || w.height < SMALLEST_WINDOW || w.layer < 0 {
+            return;
+        }
+        if w.layer > 0 {
+            if w.on_screen || w.ordered_in == Some(true) {
+                self.above += 1;
+            }
+            return;
+        }
+        if w.on_screen {
+            self.shown += 1;
+        } else if w.ordered_in == Some(true) {
+            self.elsewhere += 1;
+        } else if w.minimized == Some(true) {
+            self.minimized += 1;
+        } else if w.hidden_with_app == Some(true) {
+            self.hidden += 1;
+        } else if w.on_a_desktop == Some(false)
+            || (w.ordered_in == Some(false) && w.minimized == Some(false) && w.hidden_with_app == Some(false))
+        {
+            self.leftover += 1;
+        } else {
+            self.unsure += 1;
+        }
+    }
 
-impl AxWindow {
-    fn counts(&self) -> bool {
-        self.subrole != "AXDesktop"
-            && (self.minimized || self.size.is_none_or(|(w, h)| w >= SMALLEST_WINDOW && h >= SMALLEST_WINDOW))
+    /// Ordinary windows the person still has.
+    pub fn windows(&self) -> u32 {
+        self.shown + self.elsewhere + self.minimized + self.hidden
     }
 }
 
-/// What the Accessibility interface says about one app: its windows.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Ax {
-    pub windows: Vec<AxWindow>,
+/// An app seen on one check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub pid: u32,
+    /// Bundle id.
+    pub id: String,
+    /// Its windows and those of its helper processes.
+    pub held: Held,
+    /// Hidden (⌘H).
+    pub hidden: bool,
+    /// The app has finished starting.
+    pub launched: bool,
+    /// Declares itself a menu bar or background program, even while it has a Dock icon.
+    pub background: bool,
+    /// Another running app says it lives inside this one (a browser's installed web app).
+    pub hosts_another: bool,
 }
 
-impl Ax {
-    /// Every window it lists, minimised ones too, except the desktop itself and tiny helper
-    /// windows.
-    pub fn count(&self) -> u32 {
-        self.windows.iter().filter(|w| w.counts()).count() as u32
-    }
-
-    /// Ordinary windows only, not the questions an app asks about quitting.
-    pub fn documents(&self) -> u32 {
-        self.windows.iter().filter(|w| w.counts() && w.subrole == "AXStandardWindow").count() as u32
+/// How many Accessibility windows keep an app: only minimised ones add anything to what the
+/// window server already said. (It lists invisible windows like real ones, and cannot see
+/// other desktops.)
+pub fn judge(minimized: Option<u32>) -> Outcome {
+    match minimized {
+        None => Outcome::Unknown,
+        Some(0) => Outcome::Quit,
+        Some(_) => Outcome::Stay,
     }
 }
 
@@ -363,20 +384,10 @@ impl Ax {
 pub enum Outcome {
     /// Both views agree: no windows. Ask it to quit.
     Quit,
-    /// It has a window (a minimised one too).
+    /// It has a minimised window.
     Stay,
     /// Could not be read (the app did not answer). Nothing is quit.
     Unknown,
-}
-
-/// `invisible` is how many fully transparent windows the window server shows for the app:
-/// some apps keep one for good, and Accessibility lists it like any other.
-pub fn judge(ax: Option<&Ax>, invisible: u32) -> Outcome {
-    match ax {
-        None => Outcome::Unknown,
-        Some(ax) if ax.count() > invisible => Outcome::Stay,
-        Some(_) => Outcome::Quit,
-    }
 }
 
 /// How the apps can be checked right now.
@@ -388,23 +399,30 @@ pub enum Trust {
     Basic,
 }
 
-/// With Accessibility: how many checks in a row must find no windows.
+/// How many checks in a row must find no windows. With a 1.5 s check an app is asked 1.5 to
+/// 3 seconds after its last window closed.
 pub const CHECKS: u8 = 2;
 
-/// Without it: more, because nothing confirms. With a 1.5 s check this is 6 seconds, long
-/// enough for an app that closes one window and opens another, or a desktop switch.
-pub const BASIC_CHECKS: u8 = 4;
+/// The same for an app first seen a moment ago, which may be between a splash screen and its
+/// first real window.
+pub const NEW_CHECKS: u8 = 4;
 
-/// Without Accessibility an ordinary window must be seen this many checks in a row to count
-/// as "the app is in use again" after it was asked to quit, so a short question does not.
-const BASIC_RETURN: u8 = 3;
+/// An app counts as new for this many checks.
+const NEW_FOR: u8 = 10;
 
-/// Without Accessibility an app that is asked twice and still runs is left alone for good.
-const BASIC_ASKS: u8 = 2;
+/// An app that still has not said it finished starting after this many checks is treated as
+/// started, so that one which never says cannot stay exempt.
+const START_LIMIT: u8 = 20;
 
-/// With Accessibility, after the app said it has a window (or did not answer) it is not asked
-/// again until what the window server shows for it changes, or this many checks have passed.
-const HELD_CHECKS: u8 = 10;
+/// After being asked and staying, a window must be there this many checks in a row for the
+/// app to count as in use again, so a short "really quit?" question does not.
+const RETURN: u8 = 3;
+
+/// The same once it has stayed twice, so an app with a lasting question is not nagged.
+const RETURN_AFTER_TWO: u8 = 8;
+
+/// After Accessibility said no (or nothing), checks to wait before asking it again.
+const HELD_CHECKS: u8 = 4;
 
 /// Checks to wait after asking before saying that the app is still running.
 const GRACE: u8 = 3;
@@ -415,19 +433,24 @@ const GRACE: u8 = 3;
 pub enum Why {
     Excluded,
     Protected,
+    Background,
     Starting,
-    Hidden,
     /// Not seen with a window since watching began, so it is not an app whose window closed.
     NoWindowYet,
     HasWindow(u32),
-    /// Without Accessibility: no ordinary window, but a minimised, kept or other-desktop
-    /// window, or a question or panel, is still there.
-    CoveredWindow,
+    OtherDesktop,
+    Minimized,
+    Hidden,
+    /// An alert or panel above the normal windows.
+    Panel,
+    /// A window is out of sight and, without Accessibility, it cannot be told why.
+    Unsure,
+    HostsAnother,
     /// No windows for this many checks in a row, of this many needed.
     Counting(u8, u8),
-    /// Waiting for the app's own answer about its windows.
+    /// Waiting for the Accessibility answer.
     Asking,
-    /// The app says it still has a window (a minimised one, say).
+    /// Accessibility says there is a minimised window.
     AxFoundWindow,
     /// The app did not answer.
     AxUnreadable,
@@ -437,8 +460,6 @@ pub enum Why {
     Asked,
     /// Asked, and it is still running: it said no or is asking the person.
     AskedStillRunning,
-    /// Asked twice without Accessibility, still running: left alone.
-    GaveUp,
 }
 
 impl Why {
@@ -447,47 +468,53 @@ impl Why {
         match self {
             Why::Excluded => "excluded",
             Why::Protected => "protected",
+            Why::Background => "menu-bar-or-background-app",
             Why::Starting => "starting",
-            Why::Hidden => "hidden",
             Why::NoWindowYet => "no-window-seen-yet",
             Why::HasWindow(_) => "has-window",
-            Why::CoveredWindow => "minimised-other-desktop-or-dialog",
+            Why::OtherDesktop => "window-on-another-desktop",
+            Why::Minimized => "minimised-window",
+            Why::Hidden => "hidden-with-its-windows",
+            Why::Panel => "dialog-or-panel-open",
+            Why::Unsure => "window-out-of-sight-cannot-tell",
+            Why::HostsAnother => "another-app-runs-inside-it",
             Why::Counting(..) => "no-windows-counting",
-            Why::Asking => "asking-accessibility",
-            Why::AxFoundWindow => "accessibility-found-window",
+            Why::Asking => "checking-accessibility",
+            Why::AxFoundWindow => "accessibility-found-minimised-window",
             Why::AxUnreadable => "accessibility-unreadable",
             Why::LastLook => "not-sent-will-retry",
             Why::Asked => "asked-to-quit",
             Why::AskedStillRunning => "asked-and-still-running",
-            Why::GaveUp => "gave-up",
         }
     }
 
     /// The sentence for the App Manager.
     pub fn describe(self) -> String {
         match self {
-            Why::Excluded => "Kept running: it is on your \u{201C}Don\u{2019}t Quit on Close\u{201D} list.".to_owned(),
-            Why::Protected => "Never closed automatically: it is a system app or part of this program.".to_owned(),
-            Why::Starting => "Still starting up.".to_owned(),
-            Why::Hidden => "Hidden (\u{2318}H), so its windows are left alone.".to_owned(),
-            Why::NoWindowYet => "Not quit: no window of it has been seen open since watching began.".to_owned(),
-            Why::HasWindow(1) => "Has 1 window open.".to_owned(),
-            Why::HasWindow(n) => format!("Has {n} windows open."),
-            Why::CoveredWindow => {
-                "Not quit: it still has a minimised window, a window on another desktop, or an open question."
-                    .to_owned()
+            Why::Excluded => "Kept running: it is on your \u{201C}Don\u{2019}t Quit on Close\u{201D} list.",
+            Why::Protected => "Never closed automatically: it is a system app or part of this program.",
+            Why::Background => "Never closed automatically: it is a menu bar or background app.",
+            Why::Starting => "Still starting up.",
+            Why::NoWindowYet => "Not quit: no window of it has been seen open since watching began.",
+            Why::HasWindow(1) => "Has 1 window open.",
+            Why::HasWindow(n) => return format!("Has {n} windows open."),
+            Why::OtherDesktop => "Has a window on another desktop.",
+            Why::Minimized => "Has a minimised window.",
+            Why::Hidden => "Hidden (\u{2318}H), so its windows are left alone.",
+            Why::Panel => "Not quit: a dialog or floating panel is open.",
+            Why::Unsure => {
+                "Not quit: a window is out of sight, and without Accessibility it can\u{2019}t be told whether it is closed."
             }
-            Why::Counting(n, of) => format!("No windows: waiting to be sure ({n} of {of})."),
-            Why::Asking => "No windows: checking with the app.".to_owned(),
-            Why::AxFoundWindow => "Not quit: the app says it still has a window (a minimised one, perhaps).".to_owned(),
-            Why::AxUnreadable => "Not quit: the app did not answer when asked about its windows.".to_owned(),
-            Why::LastLook => {
-                "Not quit yet: the request could not be sent just then. It will be tried again.".to_owned()
-            }
-            Why::Asked => "Asked to quit when its last window closed.".to_owned(),
-            Why::AskedStillRunning => "Asked to quit, but it is still running: it said no or is asking you.".to_owned(),
-            Why::GaveUp => "Not quit: it was asked twice and kept running.".to_owned(),
+            Why::HostsAnother => "Not quit: another open app runs inside it.",
+            Why::Counting(n, of) => return format!("No windows: waiting to be sure ({n} of {of})."),
+            Why::Asking => "No windows: checking with the app.",
+            Why::AxFoundWindow => "Not quit: it has a minimised window.",
+            Why::AxUnreadable => "Not quit: the app did not answer when asked about its windows.",
+            Why::LastLook => "Not quit yet: the request could not be sent just then. It will be tried again.",
+            Why::Asked => "Asked to quit when its last window closed.",
+            Why::AskedStillRunning => "Asked to quit, but it is still running: it said no or is asking you.",
         }
+        .to_owned()
     }
 }
 
@@ -498,47 +525,33 @@ enum Phase {
     Idle,
     /// Looks windowless; waiting for the Accessibility answer.
     Verifying,
-    /// Asked to quit, once. It stays this way, whatever the app answers, until an ordinary
-    /// window of its own shows up again, so an app that refuses is not asked in a loop.
-    Asked { probing: bool },
+    /// Asked to quit. It stays this way until it has a window again.
+    Asked,
 }
 
 #[derive(Default)]
 struct Track {
+    /// Checks since it was first seen.
+    age: u8,
     had_window: bool,
     empty_checks: u8,
     /// Checks since it was asked.
     waited: u8,
-    /// Ordinary windows in a row, while asked without Accessibility.
+    /// Checks in a row with a window, since it was asked.
     returned: u8,
-    /// How many times it was asked to quit without Accessibility.
+    /// Times it was asked and stayed.
     asks: u8,
     phase: Phase,
-    trust: Option<Trust>,
-    /// `present` and `dialogs` on the last check.
-    picture: (u32, u32),
-    /// The last answer that kept it open, while `picture` is still what it was then.
-    held: Option<Why>,
-    /// Checks since that answer.
-    rested: u8,
-}
-
-impl Track {
-    /// A window is open again: a normal app, whatever happened before.
-    fn reopened(&self) -> Track {
-        Track { had_window: true, asks: self.asks, trust: self.trust, ..Track::default() }
-    }
+    /// Checks left before Accessibility is asked again, and what it said.
+    resting: Option<(u8, Why)>,
 }
 
 /// What one check wants done.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Check {
-    /// `Trust::Full`: apps with no windows for `CHECKS` checks in a row. Ask the
-    /// Accessibility interface, then call [`CloseWatch::settle`].
+    /// `Trust::Full`: apps that look windowless. Ask the Accessibility interface, then call
+    /// [`CloseWatch::settle`].
     pub verify: Vec<u32>,
-    /// Apps that were asked to quit and now show a window again: look whether it is an
-    /// ordinary one, then call [`CloseWatch::probed`].
-    pub probe: Vec<u32>,
     /// `Trust::Basic`: apps to ask to quit right now.
     pub quit: Vec<u32>,
 }
@@ -583,9 +596,7 @@ impl CloseWatch {
         }
     }
 
-    /// Feeds one check. An app must have shown a window since it was first seen, and show
-    /// none on enough checks in a row; only then is it passed on. Hidden and starting apps,
-    /// protected apps and the `excluded` ones are not watched at all.
+    /// Feeds one check. Excluded, protected and background apps are not watched at all.
     pub fn check(&mut self, seen: &[Seen], excluded: &[String], protected: &[String], trust: Trust) -> Check {
         let mut now = HashSet::new();
         let mut out = Check::default();
@@ -594,6 +605,8 @@ impl CloseWatch {
                 self.note(app.pid, Why::Protected);
             } else if is_listed(excluded, &app.id) {
                 self.note(app.pid, Why::Excluded);
+            } else if app.background {
+                self.note(app.pid, Why::Background);
             } else {
                 now.insert(app.pid);
                 let mut track = self.tracks.remove(&app.pid).unwrap_or_default();
@@ -609,127 +622,106 @@ impl CloseWatch {
     }
 
     fn step(track: &mut Track, app: &Seen, trust: Trust, out: &mut Check) -> Why {
-        if track.trust != Some(trust) {
-            // A different way of checking starts from nothing; what was asked stays asked.
-            track.empty_checks = 0;
-            if track.phase == Phase::Verifying {
-                track.phase = Phase::Idle;
-            }
-            track.trust = Some(trust);
-            track.held = None;
-        }
-        let picture = (app.present, app.dialogs);
-        if std::mem::replace(&mut track.picture, picture) != picture {
-            track.held = None;
-        }
-        if !app.launched {
-            track.empty_checks = 0;
+        track.age = track.age.saturating_add(1);
+        if !app.launched && track.age <= START_LIMIT {
             return Why::Starting;
         }
-        if app.hidden {
-            track.held = None;
-            track.empty_checks = 0;
-            return Why::Hidden;
+        let held = &app.held;
+        // What keeps it open, if anything.
+        let keeps = if held.shown > 0 {
+            Some(Why::HasWindow(held.shown + held.elsewhere + held.minimized))
+        } else if held.elsewhere > 0 {
+            Some(Why::OtherDesktop)
+        } else if held.minimized > 0 {
+            Some(Why::Minimized)
+        } else if held.hidden > 0 {
+            Some(Why::Hidden)
+        } else if held.above > 0 {
+            Some(Why::Panel)
+        } else if held.unsure > 0 && trust == Trust::Basic {
+            // Without the tags a hidden app's windows are all of this kind.
+            Some(if app.hidden { Why::Hidden } else { Why::Unsure })
+        } else if held.unsure > 0 && app.hidden {
+            Some(Why::Hidden)
+        } else {
+            None
+        };
+        let has_window = held.windows() > 0;
+        track.had_window |= has_window;
+        if track.phase == Phase::Asked {
+            track.waited = track.waited.saturating_add(1);
+            track.returned = if has_window { track.returned.saturating_add(1) } else { 0 };
+            let needed = if track.asks >= 2 { RETURN_AFTER_TWO } else { RETURN };
+            if track.returned < needed {
+                return if track.waited < GRACE { Why::Asked } else { Why::AskedStillRunning };
+            }
+            track.phase = Phase::Idle;
         }
-        let shows = app.windows > 0;
-        match track.phase {
-            Phase::Asked { probing } => {
-                track.waited = track.waited.saturating_add(1);
-                match trust {
-                    Trust::Full if shows && !probing => {
-                        track.phase = Phase::Asked { probing: true };
-                        out.probe.push(app.pid);
-                    }
-                    Trust::Full if !shows => track.phase = Phase::Asked { probing: false },
-                    Trust::Full => {}
-                    Trust::Basic if shows => {
-                        track.returned += 1;
-                        if track.returned >= BASIC_RETURN {
-                            *track = track.reopened();
-                            return Why::HasWindow(app.windows);
-                        }
-                    }
-                    Trust::Basic => track.returned = 0,
-                }
-                if track.waited < GRACE {
-                    Why::Asked
-                } else if trust == Trust::Basic && track.asks >= BASIC_ASKS {
-                    Why::GaveUp
-                } else {
-                    Why::AskedStillRunning
-                }
+        if let Some(why) = keeps {
+            // A window that came back, also while Accessibility was being asked.
+            track.phase = Phase::Idle;
+            track.empty_checks = 0;
+            track.resting = None;
+            return why;
+        }
+        if !track.had_window {
+            return Why::NoWindowYet;
+        }
+        if app.hosts_another {
+            track.empty_checks = 0;
+            track.phase = Phase::Idle;
+            return Why::HostsAnother;
+        }
+        if track.phase == Phase::Verifying {
+            return Why::Asking;
+        }
+        if let Some((left, why)) = track.resting {
+            track.resting = (left > 1).then_some((left - 1, why));
+            return why;
+        }
+        track.empty_checks = track.empty_checks.saturating_add(1);
+        let needed = if track.age <= NEW_FOR { NEW_CHECKS } else { CHECKS };
+        if track.empty_checks < needed {
+            return Why::Counting(track.empty_checks, needed);
+        }
+        match trust {
+            Trust::Full => {
+                track.phase = Phase::Verifying;
+                out.verify.push(app.pid);
+                Why::Asking
             }
-            Phase::Verifying if !shows => track.held.unwrap_or(Why::Asking),
-            Phase::Verifying | Phase::Idle if shows => {
-                // Also a window that came back while the app was being asked.
-                *track = track.reopened();
-                Why::HasWindow(app.windows)
-            }
-            Phase::Verifying | Phase::Idle => {
-                if !track.had_window {
-                    return Why::NoWindowYet;
-                }
-                if trust == Trust::Basic && (app.present > 0 || app.dialogs > 0) {
-                    track.empty_checks = 0;
-                    return Why::CoveredWindow;
-                }
-                if let Some(why) = track.held {
-                    // Nothing changed since the app said so: ask again only now and then.
-                    track.rested += 1;
-                    if track.rested >= HELD_CHECKS {
-                        track.phase = Phase::Verifying;
-                        out.verify.push(app.pid);
-                    }
-                    return why;
-                }
-                track.empty_checks += 1;
-                let needed = if trust == Trust::Full { CHECKS } else { BASIC_CHECKS };
-                if track.empty_checks < needed {
-                    return Why::Counting(track.empty_checks, needed);
-                }
-                match trust {
-                    Trust::Full => {
-                        track.phase = Phase::Verifying;
-                        out.verify.push(app.pid);
-                        Why::Asking
-                    }
-                    Trust::Basic if track.asks >= BASIC_ASKS => Why::GaveUp,
-                    Trust::Basic => {
-                        track.phase = Phase::Asked { probing: false };
-                        track.asks += 1;
-                        track.waited = 0;
-                        track.returned = 0;
-                        track.empty_checks = 0;
-                        out.quit.push(app.pid);
-                        Why::Asked
-                    }
-                }
+            Trust::Basic => {
+                Self::ask(track);
+                out.quit.push(app.pid);
+                Why::Asked
             }
         }
     }
 
-    /// The answer for an app from `Check::verify`. Returns whether to ask it to quit. When
-    /// it is not asked, the answer holds until the app's windows change (see `HELD_CHECKS`).
+    fn ask(track: &mut Track) {
+        track.phase = Phase::Asked;
+        track.asks = track.asks.saturating_add(1);
+        track.waited = 0;
+        track.returned = 0;
+        track.empty_checks = 0;
+    }
+
+    /// The answer for an app from `Check::verify`. Returns whether to ask it to quit.
     pub fn settle(&mut self, pid: u32, outcome: Outcome) -> bool {
         let Some(track) = self.tracks.get_mut(&pid).filter(|t| t.phase == Phase::Verifying) else { return false };
-        track.empty_checks = 0;
         let why = match outcome {
             Outcome::Quit => {
-                track.phase = Phase::Asked { probing: false };
-                track.waited = 0;
+                Self::ask(track);
                 Why::Asked
             }
-            Outcome::Stay => {
+            Outcome::Stay | Outcome::Unknown => {
+                let why = if outcome == Outcome::Stay { Why::AxFoundWindow } else { Why::AxUnreadable };
                 track.phase = Phase::Idle;
-                Why::AxFoundWindow
-            }
-            Outcome::Unknown => {
-                track.phase = Phase::Idle;
-                Why::AxUnreadable
+                track.empty_checks = 0;
+                track.resting = Some((HELD_CHECKS, why));
+                why
             }
         };
-        track.held = (outcome != Outcome::Quit).then_some(why);
-        track.rested = 0;
         self.note(pid, why);
         outcome == Outcome::Quit
     }
@@ -737,24 +729,11 @@ impl CloseWatch {
     /// An app that was to be asked was not after all: the last look found something, or the
     /// quit could not be sent. It is not "asked": the wait simply starts again.
     pub fn not_asked(&mut self, pid: u32) {
-        let Some(track) = self.tracks.get_mut(&pid).filter(|t| matches!(t.phase, Phase::Asked { .. })) else { return };
+        let Some(track) = self.tracks.get_mut(&pid).filter(|t| t.phase == Phase::Asked) else { return };
         track.phase = Phase::Idle;
         track.asks = track.asks.saturating_sub(1);
         track.empty_checks = 0;
         self.note(pid, Why::LastLook);
-    }
-
-    /// The answer for an app from `Check::probe`: with an ordinary window of its own it is
-    /// a normal app again, and may be asked after that window closes.
-    pub fn probed(&mut self, pid: u32, ordinary_windows: u32) {
-        let Some(track) = self.tracks.get_mut(&pid) else { return };
-        if matches!(track.phase, Phase::Asked { .. }) {
-            if ordinary_windows > 0 {
-                *track = track.reopened();
-            } else {
-                track.phase = Phase::Asked { probing: false };
-            }
-        }
     }
 }
 
@@ -762,8 +741,8 @@ impl CloseWatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watching {
     Off,
-    /// Switched on and macOS has not given the Accessibility permission: the stricter check
-    /// is used, which waits longer and never looks inside an app.
+    /// Switched on and macOS has not given the Accessibility permission. It works from the
+    /// window list alone.
     Basic(usize),
     Apps(usize),
 }
@@ -773,14 +752,12 @@ impl Watching {
         let apps = |n: usize| if n == 1 { "1 app".to_owned() } else { format!("{n} apps") };
         match self {
             Watching::Off => "Quits an app when its last window closes.".to_owned(),
-            Watching::Basic(n) => {
-                format!("Watching {}, carefully. Allow Accessibility to quit apps sooner and more surely.", apps(n))
-            }
+            Watching::Basic(n) => format!("Watching {}. Accessibility is off.", apps(n)),
             Watching::Apps(n) => format!("Watching {}.", apps(n)),
         }
     }
 
-    /// The Accessibility permission would make it work better, so offer to allow it.
+    /// The Accessibility permission would add a second check, so offer to allow it.
     pub fn wants_permission(self) -> bool {
         matches!(self, Watching::Basic(_))
     }
@@ -888,17 +865,63 @@ mod tests {
         assert!(!is_protected("org.mozilla.firefox", &[]));
     }
 
+    fn window(layer: i64, on_screen: bool) -> ServerWindow {
+        ServerWindow {
+            layer,
+            alpha: 1.0,
+            width: 800.0,
+            height: 600.0,
+            on_screen,
+            ordered_in: Some(on_screen),
+            minimized: Some(false),
+            hidden_with_app: Some(false),
+            on_a_desktop: Some(true),
+        }
+    }
+
+    fn held(windows: &[ServerWindow]) -> Held {
+        let mut held = Held::default();
+        windows.iter().for_each(|w| held.add(w));
+        held
+    }
+
+    #[test]
+    fn windows_are_sorted_by_why_they_are_out_of_sight() {
+        let off = window(0, false);
+        // Measured on macOS 27: shown, another desktop, minimised, hidden with the app.
+        assert_eq!(held(&[window(0, true)]).shown, 1);
+        assert_eq!(held(&[ServerWindow { ordered_in: Some(true), ..off }]).elsewhere, 1);
+        assert_eq!(held(&[ServerWindow { minimized: Some(true), ..off }]).minimized, 1);
+        assert_eq!(held(&[ServerWindow { hidden_with_app: Some(true), ..off }]).hidden, 1);
+        // Ordered out but still on the desktop in view: what Qt apps keep after a close.
+        let kept = held(&[off]);
+        assert_eq!((kept.leftover, kept.windows(), kept.unsure), (1, 0, 0));
+        // Closed: on no desktop, whatever else is unknown.
+        let closed = ServerWindow { on_a_desktop: Some(false), minimized: None, hidden_with_app: None, ..off };
+        assert_eq!(held(&[closed]).leftover, 1);
+        // Older macOS, which does not say whether it is minimised.
+        let silent = ServerWindow { minimized: None, hidden_with_app: None, ..off };
+        assert_eq!(held(&[silent]).unsure, 1);
+        // Alerts and panels, only while really there.
+        assert_eq!(held(&[window(8, true), window(3, false)]).above, 1);
+        // Strips, helpers, invisible windows and the desktop's own levels are nothing.
+        let strip = ServerWindow { width: 2560.0, height: 30.0, ..window(0, true) };
+        let ghost = ServerWindow { alpha: 0.0, ..window(0, true) };
+        assert_eq!(held(&[strip, ghost, window(-1, true)]), Held::default());
+    }
+
     fn seen(pid: u32, windows: u32) -> Seen {
         Seen {
             pid,
             id: "com.x.app".to_owned(),
-            windows,
-            present: windows,
-            dialogs: 0,
-            status_item: false,
-            hidden: false,
+            held: Held { shown: windows, ..Held::default() },
             launched: true,
+            ..Seen::default()
         }
+    }
+
+    fn with(held: Held) -> Seen {
+        Seen { held, ..seen(1, 0) }
     }
 
     const FULL: Trust = Trust::Full;
@@ -908,358 +931,223 @@ mod tests {
         w.check(apps, &[], &[], trust)
     }
 
-    /// Runs a check and answers every verification with `outcome`; returns who is asked.
-    fn step(w: &mut CloseWatch, apps: &[Seen], outcome: Outcome) -> Vec<u32> {
-        let check = look(w, apps, FULL);
-        check.verify.into_iter().filter(|&pid| w.settle(pid, outcome)).collect()
-    }
-
-    /// `n` checks without Accessibility; returns every app that was asked to quit.
-    fn basic(w: &mut CloseWatch, apps: &[Seen], n: usize) -> Vec<u32> {
-        (0..n).flat_map(|_| look(w, apps, BASIC).quit).collect()
-    }
-
-    #[test]
-    fn only_real_looking_windows_count() {
-        // An ordinary window, also a small one such as a calculator.
-        assert!(is_window(0, 1.0, 1280.0, 800.0));
-        assert!(is_window(0, 1.0, 230.0, 320.0));
-        // The strips and helpers every app has in the full list.
-        assert!(!is_window(0, 1.0, 2560.0, 30.0));
-        assert!(!is_window(0, 1.0, 2048.0, 46.0));
-        assert!(!is_window(0, 1.0, 64.0, 64.0));
-        // Invisible, menus, tooltips, the Dock, menu bar items.
-        assert!(!is_window(0, 0.0, 800.0, 600.0));
-        assert!(!is_window(8, 1.0, 800.0, 600.0));
-        assert!(!is_window(STATUS_LAYER, 1.0, 800.0, 600.0));
-        assert!(!is_window(-1, 1.0, 800.0, 600.0));
-    }
-
-    #[test]
-    fn questions_and_panels_are_dialogs() {
-        // A "Save changes?" alert (layer 8) and a floating palette (layer 3), at their size.
-        assert!(is_dialog(8, 1.0, 640.0, 480.0));
-        assert!(is_dialog(3, 1.0, 300.0, 200.0));
-        // Not ordinary windows, menu bar items, menus, tooltips, tiny or invisible ones.
-        assert!(!is_dialog(0, 1.0, 640.0, 480.0));
-        assert!(!is_dialog(STATUS_LAYER, 1.0, 640.0, 480.0));
-        assert!(!is_dialog(101, 1.0, 640.0, 480.0));
-        assert!(!is_dialog(8, 1.0, 100.0, 30.0));
-        assert!(!is_dialog(8, 0.0, 640.0, 480.0));
-    }
-
-    fn win(subrole: &str, minimized: bool, size: Option<(f64, f64)>) -> AxWindow {
-        AxWindow { subrole: subrole.to_owned(), minimized, size }
-    }
-
-    #[test]
-    fn accessibility_counts_every_real_window() {
-        let big = Some((800.0, 600.0));
-        let ax = |windows: Vec<AxWindow>| Ax { windows };
-        assert_eq!(ax(vec![]).count(), 0);
-        // The desktop is not a window; a tiny helper is not; a minimised one is, however small.
-        assert_eq!(ax(vec![win("AXDesktop", false, big)]).count(), 0);
-        assert_eq!(ax(vec![win("AXStandardWindow", false, Some((20.0, 20.0)))]).count(), 0);
-        assert_eq!(ax(vec![win("AXStandardWindow", true, Some((20.0, 20.0)))]).count(), 1);
-        // No size given: counted, to be careful.
-        assert_eq!(ax(vec![win("AXUnknown", false, None)]).count(), 1);
-        let mixed =
-            ax(vec![win("AXStandardWindow", false, big), win("AXDialog", false, big), win("AXDesktop", false, big)]);
-        assert_eq!(mixed.count(), 2);
-        assert_eq!(mixed.documents(), 1);
-    }
-
-    #[test]
-    fn accessibility_must_agree_before_anything_is_quit() {
-        let big = Some((800.0, 600.0));
-        let ax = |windows: Vec<AxWindow>| Ax { windows };
-        assert_eq!(judge(None, 0), Outcome::Unknown);
-        assert_eq!(judge(Some(&ax(vec![])), 0), Outcome::Quit);
-        assert_eq!(judge(Some(&ax(vec![win("AXDesktop", false, big)])), 0), Outcome::Quit);
-        assert_eq!(judge(Some(&ax(vec![win("AXDialog", false, big)])), 0), Outcome::Stay);
-        // A minimised window is a window.
-        assert_eq!(judge(Some(&ax(vec![win("AXStandardWindow", true, big)])), 0), Outcome::Stay);
-        // An app that keeps one invisible window for good: it does not count, a second one does.
-        let one = ax(vec![win("AXStandardWindow", false, big)]);
-        assert_eq!(judge(Some(&one), 1), Outcome::Quit);
-        let two = ax(vec![win("AXStandardWindow", false, big), win("AXStandardWindow", true, big)]);
-        assert_eq!(judge(Some(&two), 1), Outcome::Stay);
-    }
-
-    #[test]
-    fn asks_after_two_empty_checks_once() {
-        let mut w = CloseWatch::default();
-        assert!(step(&mut w, &[seen(1, 1)], Outcome::Quit).is_empty());
-        assert!(step(&mut w, &[seen(1, 0)], Outcome::Quit).is_empty());
-        assert_eq!(step(&mut w, &[seen(1, 0)], Outcome::Quit), vec![1]);
-        // Not again, however long it stays open without windows.
-        for _ in 0..5 {
-            assert_eq!(look(&mut w, &[seen(1, 0)], FULL), Check::default());
+    /// `n` checks; Accessibility, where asked, answers `Quit`. Returns who is asked to quit.
+    fn run(w: &mut CloseWatch, apps: &[Seen], trust: Trust, n: usize) -> Vec<u32> {
+        let mut asked = Vec::new();
+        for _ in 0..n {
+            let check = look(w, apps, trust);
+            asked.extend(check.quit);
+            asked.extend(check.verify.into_iter().filter(|&pid| w.settle(pid, Outcome::Quit)));
         }
-        assert_eq!(w.why(1), Some(Why::AskedStillRunning));
+        asked
+    }
+
+    /// A watcher that has seen app 1 with a window long enough not to be "new".
+    fn settled(trust: Trust) -> CloseWatch {
+        let mut w = CloseWatch::default();
+        assert!(run(&mut w, &[seen(1, 1)], trust, usize::from(NEW_FOR)).is_empty());
+        w
     }
 
     #[test]
-    fn an_app_with_another_window_is_not_asked() {
-        let mut w = CloseWatch::default();
-        for windows in [2, 1, 1, 1] {
-            assert!(step(&mut w, &[seen(1, windows)], Outcome::Quit).is_empty());
+    fn asks_after_two_empty_checks_once_with_or_without_accessibility() {
+        for trust in [FULL, BASIC] {
+            let mut w = settled(trust);
+            assert!(run(&mut w, &[seen(1, 0)], trust, 1).is_empty());
+            assert_eq!(run(&mut w, &[seen(1, 0)], trust, 1), vec![1]);
+            assert!(run(&mut w, &[seen(1, 0)], trust, 100).is_empty());
+            assert_eq!(w.why(1), Some(Why::AskedStillRunning));
         }
-        // The last one closes.
-        assert!(step(&mut w, &[seen(1, 0)], Outcome::Quit).is_empty());
-        assert_eq!(step(&mut w, &[seen(1, 0)], Outcome::Quit), vec![1]);
+    }
+
+    #[test]
+    fn a_new_app_is_given_longer() {
+        let mut w = CloseWatch::default();
+        run(&mut w, &[seen(1, 1)], BASIC, 1);
+        assert!(run(&mut w, &[seen(1, 0)], BASIC, usize::from(NEW_CHECKS) - 1).is_empty());
+        assert_eq!(run(&mut w, &[seen(1, 0)], BASIC, 1), vec![1]);
+    }
+
+    #[test]
+    fn leftover_windows_do_not_keep_an_app() {
+        // The old rule left such an app (any Qt app) running for good without Accessibility.
+        for trust in [FULL, BASIC] {
+            let mut w = settled(trust);
+            let closed = with(Held { leftover: 3, ..Held::default() });
+            assert_eq!(run(&mut w, &[closed], trust, usize::from(CHECKS)), vec![1]);
+        }
+        // Also when the app is "hidden" but has nothing hidden to come back to.
+        let mut w = settled(BASIC);
+        let gone = Seen { hidden: true, ..with(Held { leftover: 1, ..Held::default() }) };
+        assert_eq!(run(&mut w, &[gone], BASIC, usize::from(CHECKS)), vec![1]);
+    }
+
+    #[test]
+    fn every_window_the_person_still_has_keeps_it() {
+        let cases = [
+            (Held { shown: 2, ..Held::default() }, Why::HasWindow(2)),
+            (Held { elsewhere: 1, ..Held::default() }, Why::OtherDesktop),
+            (Held { minimized: 1, ..Held::default() }, Why::Minimized),
+            (Held { hidden: 1, ..Held::default() }, Why::Hidden),
+            (Held { above: 1, ..Held::default() }, Why::Panel),
+        ];
+        for trust in [FULL, BASIC] {
+            for (held, why) in cases {
+                let mut w = settled(trust);
+                assert!(run(&mut w, &[with(held)], trust, 40).is_empty());
+                assert_eq!(w.why(1), Some(why));
+                // It closes at last: the wait starts then.
+                assert!(run(&mut w, &[seen(1, 0)], trust, 1).is_empty());
+                assert_eq!(run(&mut w, &[seen(1, 0)], trust, 1), vec![1]);
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_told_is_left_to_accessibility() {
+        let unsure = with(Held { unsure: 1, ..Held::default() });
+        let mut w = settled(BASIC);
+        assert!(run(&mut w, std::slice::from_ref(&unsure), BASIC, 40).is_empty());
+        assert_eq!(w.why(1), Some(Why::Unsure));
+        let mut w = settled(FULL);
+        assert_eq!(run(&mut w, std::slice::from_ref(&unsure), FULL, usize::from(CHECKS)), vec![1]);
+        // But not for a hidden app, whose windows Accessibility does not tell apart.
+        let mut w = settled(FULL);
+        assert!(run(&mut w, &[Seen { hidden: true, ..unsure }], FULL, 40).is_empty());
+        assert_eq!(w.why(1), Some(Why::Hidden));
     }
 
     #[test]
     fn a_short_gap_does_not_count() {
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 1)], FULL);
-        look(&mut w, &[seen(1, 0)], FULL);
-        look(&mut w, &[seen(1, 1)], FULL);
-        assert!(step(&mut w, &[seen(1, 0)], Outcome::Quit).is_empty());
+        let mut w = settled(BASIC);
+        for _ in 0..5 {
+            assert!(run(&mut w, &[seen(1, 0)], BASIC, 1).is_empty());
+            assert!(run(&mut w, &[seen(1, 1)], BASIC, 1).is_empty());
+        }
     }
 
     #[test]
     fn apps_that_never_had_a_window_are_left_alone() {
         for trust in [FULL, BASIC] {
             let mut w = CloseWatch::default();
-            for _ in 0..8 {
-                assert_eq!(look(&mut w, &[seen(1, 0)], trust), Check::default());
-            }
+            let helper = with(Held { leftover: 2, above: 0, ..Held::default() });
+            assert!(run(&mut w, &[helper], trust, 40).is_empty());
             assert_eq!(w.why(1), Some(Why::NoWindowYet));
         }
     }
 
     #[test]
-    fn excluded_and_protected_apps_are_left_alone_but_menu_bar_apps_are_not() {
+    fn excluded_protected_and_background_apps_are_left_alone() {
         let app = |pid, id: &str, windows| Seen { id: id.to_owned(), ..seen(pid, windows) };
         let all = |n| {
-            [
-                app(1, "com.x.app", n),
-                app(2, "com.apple.Notes", n),
-                Seen { status_item: true, ..app(3, "com.x.tray", n) },
-            ]
+            [app(1, "com.x.app", n), app(2, "com.apple.Notes", n), Seen { background: true, ..app(3, "com.x.tray", n) }]
         };
         let listed = ["COM.X.APP".to_owned()];
         let mut w = CloseWatch::default();
-        w.check(&all(1), &listed, &[], FULL);
-        w.check(&all(0), &listed, &[], FULL);
-        // Only the app with a menu bar item (WPS, Dropbox, Slack) is watched like any other.
-        assert_eq!(w.check(&all(0), &listed, &[], FULL).verify, vec![3]);
+        w.check(&all(1), &listed, &[], BASIC);
+        for _ in 0..8 {
+            assert_eq!(w.check(&all(0), &listed, &[], BASIC), Check::default());
+        }
         assert_eq!(w.why(1), Some(Why::Excluded));
         assert_eq!(w.why(2), Some(Why::Protected));
-        assert_eq!(w.watching(), 1);
-        // Taken off the list, the app still has to be seen with a window first.
-        let mut w = CloseWatch::default();
-        for _ in 0..4 {
-            assert!(w.check(&all(0), &[], &[], FULL).verify.is_empty());
-        }
+        assert_eq!(w.why(3), Some(Why::Background));
+        assert_eq!(w.watching(), 0);
         // The panel itself, named in `protected`, is never watched.
-        let mut w = CloseWatch::default();
         let own = ["com.x.app".to_owned()];
         w.check(&[seen(1, 1)], &[], &own, FULL);
-        assert_eq!(w.check(&[seen(1, 0)], &[], &own, FULL), Check::default());
         assert_eq!(w.watching(), 0);
     }
 
     #[test]
-    fn a_hidden_or_starting_app_is_never_asked_and_its_count_starts_again() {
+    fn an_app_hosting_another_is_kept_until_that_one_is_gone() {
+        let mut w = settled(BASIC);
+        let host = Seen { hosts_another: true, ..seen(1, 0) };
+        assert!(run(&mut w, &[host], BASIC, 20).is_empty());
+        assert_eq!(w.why(1), Some(Why::HostsAnother));
+        assert_eq!(run(&mut w, &[seen(1, 0)], BASIC, usize::from(CHECKS)), vec![1]);
+    }
+
+    #[test]
+    fn starting_apps_wait_but_not_for_ever() {
         let mut w = CloseWatch::default();
-        let hidden = |pid, windows| Seen { hidden: true, ..seen(pid, windows) };
-        look(&mut w, &[seen(1, 1)], FULL);
-        look(&mut w, &[seen(1, 0)], FULL);
-        // Hidden with nothing showing: not counted, and the count before is forgotten.
-        for _ in 0..4 {
-            assert_eq!(look(&mut w, &[hidden(1, 0)], FULL), Check::default());
-        }
-        assert_eq!(w.why(1), Some(Why::Hidden));
-        assert!(step(&mut w, &[seen(1, 0)], Outcome::Quit).is_empty());
-        assert_eq!(step(&mut w, &[seen(1, 0)], Outcome::Quit), vec![1]);
-        // The same without Accessibility, and for an app that has not finished starting.
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 1)], BASIC);
-        assert!(basic(&mut w, &[Seen { hidden: true, ..seen(1, 0) }], 10).is_empty());
-        let starting = Seen { launched: false, ..seen(1, 0) };
-        assert!(basic(&mut w, &[starting], 10).is_empty());
+        let starting = Seen { launched: false, ..seen(1, 1) };
+        run(&mut w, std::slice::from_ref(&starting), BASIC, 5);
         assert_eq!(w.why(1), Some(Why::Starting));
+        // One that never says it finished is watched all the same after a while.
+        run(&mut w, &[starting], BASIC, 20);
+        assert_eq!(w.why(1), Some(Why::HasWindow(1)));
     }
 
     #[test]
     fn nothing_is_quit_unless_accessibility_agrees() {
-        for outcome in [Outcome::Stay, Outcome::Unknown] {
-            let mut w = CloseWatch::default();
-            // A minimised window: no ordinary one, but one the window server keeps.
-            let minimised = Seen { present: 1, ..seen(1, 0) };
-            step(&mut w, &[seen(1, 1)], outcome);
-            step(&mut w, std::slice::from_ref(&minimised), outcome);
-            assert!(step(&mut w, std::slice::from_ref(&minimised), outcome).is_empty());
-            let expected = if outcome == Outcome::Stay { Why::AxFoundWindow } else { Why::AxUnreadable };
-            assert_eq!(w.why(1), Some(expected));
-            w.take_changes();
-            // Not asked again on every check, and the reason does not flap.
-            for _ in 1..HELD_CHECKS {
-                assert_eq!(look(&mut w, std::slice::from_ref(&minimised), FULL), Check::default());
-            }
-            assert_eq!(look(&mut w, std::slice::from_ref(&minimised), FULL).verify, vec![1]);
-            assert_eq!(look(&mut w, std::slice::from_ref(&minimised), FULL), Check::default());
+        assert_eq!(judge(None), Outcome::Unknown);
+        assert_eq!(judge(Some(0)), Outcome::Quit);
+        assert_eq!(judge(Some(1)), Outcome::Stay);
+        for (outcome, why) in [(Outcome::Stay, Why::AxFoundWindow), (Outcome::Unknown, Why::AxUnreadable)] {
+            let mut w = settled(FULL);
+            look(&mut w, &[seen(1, 0)], FULL);
+            assert_eq!(look(&mut w, &[seen(1, 0)], FULL).verify, vec![1]);
             assert!(!w.settle(1, outcome));
-            assert!(w.take_changes().is_empty());
-            // The minimised window is closed: the usual two checks, then it is asked.
-            assert!(step(&mut w, &[seen(1, 0)], Outcome::Quit).is_empty());
-            assert_eq!(step(&mut w, &[seen(1, 0)], Outcome::Quit), vec![1]);
+            // Not asked again at once, and the reason does not flap.
+            w.take_changes();
+            for _ in 0..HELD_CHECKS {
+                assert_eq!(look(&mut w, &[seen(1, 0)], FULL), Check::default());
+                assert_eq!(w.why(1), Some(why));
+            }
+            // But it is asked again: a busy app is not exempt.
+            assert_eq!(run(&mut w, &[seen(1, 0)], FULL, usize::from(CHECKS)), vec![1]);
         }
     }
 
     #[test]
     fn an_answer_that_arrives_late_or_twice_is_ignored() {
-        let mut w = CloseWatch::default();
+        let mut w = settled(FULL);
         assert!(!w.settle(1, Outcome::Quit));
-        look(&mut w, &[seen(1, 1)], FULL);
         look(&mut w, &[seen(1, 0)], FULL);
-        let check = look(&mut w, &[seen(1, 0)], FULL);
-        assert_eq!(check.verify, vec![1]);
+        assert_eq!(look(&mut w, &[seen(1, 0)], FULL).verify, vec![1]);
         // A window came back while Accessibility was being asked.
         look(&mut w, &[seen(1, 1)], FULL);
         assert!(!w.settle(1, Outcome::Quit));
-        assert!(step(&mut w, &[seen(1, 0)], Outcome::Quit).is_empty());
-        assert_eq!(step(&mut w, &[seen(1, 0)], Outcome::Quit), vec![1]);
-        assert!(!w.settle(1, Outcome::Quit));
     }
 
     #[test]
-    fn an_app_that_refuses_is_not_asked_again_by_its_own_question() {
-        let mut w = CloseWatch::default();
-        step(&mut w, &[seen(1, 1)], Outcome::Quit);
-        step(&mut w, &[seen(1, 0)], Outcome::Quit);
-        assert_eq!(step(&mut w, &[seen(1, 0)], Outcome::Quit), vec![1]);
-        // Its "really quit?" question appears, is answered with Cancel, and goes away.
-        let shown = look(&mut w, &[seen(1, 1)], FULL);
-        assert_eq!(shown.probe, vec![1]);
-        w.probed(1, 0);
-        for _ in 0..6 {
-            assert!(look(&mut w, &[seen(1, 0)], FULL).verify.is_empty());
+    fn an_app_that_stays_is_asked_again_only_after_real_use_but_never_exempt() {
+        for trust in [FULL, BASIC] {
+            let mut w = settled(trust);
+            assert_eq!(run(&mut w, &[seen(1, 0)], trust, 2), vec![1]);
+            // Its question: a panel, or a window for a moment. Neither re-arms it.
+            let question = with(Held { above: 1, ..Held::default() });
+            assert!(run(&mut w, &[question], trust, 30).is_empty());
+            assert!(run(&mut w, &[seen(1, 1)], trust, usize::from(RETURN) - 1).is_empty());
+            assert!(run(&mut w, &[seen(1, 0)], trust, 30).is_empty());
+            // Used again, then closed: asked again, as often as that happens.
+            assert!(run(&mut w, &[seen(1, 1)], trust, usize::from(RETURN)).is_empty());
+            assert_eq!(run(&mut w, &[seen(1, 0)], trust, 2), vec![1]);
+            for _ in 0..3 {
+                assert!(run(&mut w, &[seen(1, 1)], trust, usize::from(RETURN_AFTER_TWO)).is_empty());
+                assert_eq!(run(&mut w, &[seen(1, 0)], trust, 2), vec![1]);
+            }
         }
-        // The question again, for a long while: asked about each check, never quit.
-        assert_eq!(look(&mut w, &[seen(1, 1)], FULL).probe, vec![1]);
-        // A probe in flight is not repeated.
-        assert!(look(&mut w, &[seen(1, 1)], FULL).probe.is_empty());
-        w.probed(1, 0);
-        // The person opens a real window and closes it: asked again.
-        assert_eq!(look(&mut w, &[seen(1, 1)], FULL).probe, vec![1]);
-        w.probed(1, 1);
-        assert!(look(&mut w, &[seen(1, 1)], FULL).probe.is_empty());
-        assert!(step(&mut w, &[seen(1, 0)], Outcome::Quit).is_empty());
-        assert_eq!(step(&mut w, &[seen(1, 0)], Outcome::Quit), vec![1]);
-    }
-
-    // Without the Accessibility permission
-
-    #[test]
-    fn without_accessibility_an_app_is_asked_after_four_empty_checks_and_once() {
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 2)], BASIC);
-        look(&mut w, &[seen(1, 1)], BASIC);
-        // Three empty checks are not enough, the fourth is.
-        assert!(basic(&mut w, &[seen(1, 0)], 3).is_empty());
-        assert_eq!(w.why(1), Some(Why::Counting(3, BASIC_CHECKS)));
-        assert_eq!(basic(&mut w, &[seen(1, 0)], 1), vec![1]);
-        assert_eq!(w.why(1), Some(Why::Asked));
-        // Not again straight away, however long it keeps running.
-        assert!(basic(&mut w, &[seen(1, 0)], 20).is_empty());
-        assert_eq!(w.why(1), Some(Why::AskedStillRunning));
-    }
-
-    #[test]
-    fn without_accessibility_anything_still_there_keeps_the_app_open() {
-        // A minimised window, one the window server keeps on a desktop, and an open question
-        // each count as "present", however long the ordinary windows are gone.
-        let minimised = Seen { present: 1, ..seen(1, 0) };
-        let question = Seen { dialogs: 1, ..seen(1, 0) };
-        for covered in [minimised, question] {
-            let mut w = CloseWatch::default();
-            look(&mut w, &[seen(1, 1)], BASIC);
-            assert!(basic(&mut w, &[covered], 50).is_empty());
-            assert_eq!(w.why(1), Some(Why::CoveredWindow));
-            // It closes at last: the full wait starts then, not before.
-            assert!(basic(&mut w, &[seen(1, 0)], 3).is_empty());
-            assert_eq!(basic(&mut w, &[seen(1, 0)], 1), vec![1]);
-        }
-    }
-
-    #[test]
-    fn without_accessibility_a_window_in_between_starts_the_count_again() {
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 1)], BASIC);
-        assert!(basic(&mut w, &[seen(1, 0)], 3).is_empty());
-        look(&mut w, &[seen(1, 1)], BASIC);
-        assert!(basic(&mut w, &[seen(1, 0)], 3).is_empty());
-        assert_eq!(basic(&mut w, &[seen(1, 0)], 1), vec![1]);
-    }
-
-    #[test]
-    fn without_accessibility_an_app_that_refuses_is_asked_twice_at_most() {
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 1)], BASIC);
-        assert_eq!(basic(&mut w, &[seen(1, 0)], 4), vec![1]);
-        // It shows a question for a moment (shorter than three checks): nothing changes.
-        look(&mut w, &[seen(1, 1)], BASIC);
-        assert!(basic(&mut w, &[seen(1, 0)], 30).is_empty());
-        // The person really uses it again (a window for three checks), then closes it.
-        for _ in 0..3 {
-            look(&mut w, &[seen(1, 1)], BASIC);
-        }
-        assert_eq!(w.why(1), Some(Why::HasWindow(1)));
-        assert_eq!(basic(&mut w, &[seen(1, 0)], 4), vec![1]);
-        // A third time never: it said no twice.
-        for _ in 0..3 {
-            look(&mut w, &[seen(1, 1)], BASIC);
-        }
-        assert!(basic(&mut w, &[seen(1, 0)], 40).is_empty());
-        assert_eq!(w.why(1), Some(Why::GaveUp));
     }
 
     #[test]
     fn an_app_that_was_not_asked_after_all_is_tried_again() {
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 1)], BASIC);
-        // The last look keeps finding something: however often, it is never "asked".
+        let mut w = settled(BASIC);
         for _ in 0..5 {
-            assert_eq!(basic(&mut w, &[seen(1, 0)], 4), vec![1]);
+            assert_eq!(run(&mut w, &[seen(1, 0)], BASIC, 2), vec![1]);
             w.not_asked(1);
             assert_eq!(w.why(1), Some(Why::LastLook));
         }
-        assert_eq!(basic(&mut w, &[seen(1, 0)], 4), vec![1]);
-        assert_eq!(w.why(1), Some(Why::Asked));
-    }
-
-    #[test]
-    fn switching_between_the_two_tiers_never_carries_a_count_over() {
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 1)], BASIC);
-        assert!(basic(&mut w, &[seen(1, 0)], 3).is_empty());
-        // The permission arrives: the stricter count is not reused, the new one starts at 1.
-        assert!(look(&mut w, &[seen(1, 0)], FULL).verify.is_empty());
-        assert_eq!(look(&mut w, &[seen(1, 0)], FULL).verify, vec![1]);
-        // And back, while the answer is pending: it is dropped and counted from the start.
-        assert!(look(&mut w, &[seen(1, 0)], BASIC).quit.is_empty());
-        assert!(!w.settle(1, Outcome::Quit));
     }
 
     #[test]
     fn reasons_are_reported_once_per_change() {
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 1)], FULL);
-        assert_eq!(w.take_changes(), vec![(1, Why::HasWindow(1))]);
+        let mut w = settled(FULL);
+        w.take_changes();
         look(&mut w, &[seen(1, 1)], FULL);
         assert!(w.take_changes().is_empty());
-        look(&mut w, &[seen(1, 0)], FULL);
-        look(&mut w, &[seen(1, 0)], FULL);
-        // Counting is one line, then the next step.
-        assert_eq!(w.take_changes(), vec![(1, Why::Counting(1, CHECKS)), (1, Why::Asking)]);
-        assert!(w.settle(1, Outcome::Quit));
-        assert_eq!(w.take_changes(), vec![(1, Why::Asked)]);
-        assert!(Why::Asked.describe().contains("last window"));
-        assert!(Why::GaveUp.label().contains("gave"));
+        run(&mut w, &[seen(1, 0)], FULL, 2);
+        assert_eq!(w.take_changes(), vec![(1, Why::Counting(1, CHECKS)), (1, Why::Asking), (1, Why::Asked)]);
     }
 
     #[test]
@@ -1273,13 +1161,10 @@ mod tests {
 
     #[test]
     fn a_quit_app_is_forgotten_and_a_new_run_starts_clean() {
-        let mut w = CloseWatch::default();
-        look(&mut w, &[seen(1, 1)], FULL);
+        let mut w = settled(FULL);
         look(&mut w, &[], FULL);
         // The same pid number reused by an app that has not shown a window.
-        for _ in 0..3 {
-            assert_eq!(look(&mut w, &[seen(1, 0)], FULL), Check::default());
-        }
+        assert!(run(&mut w, &[seen(1, 0)], FULL, 5).is_empty());
         w.reset();
         assert_eq!(w.watching(), 0);
         assert_eq!(w.why(1), None);

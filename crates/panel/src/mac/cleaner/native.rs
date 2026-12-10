@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use blankr_core::cleaner::{
     Access, AdminElevator, AppIdentity, DiskReader, ElevatedItem, ElevationError, Elevator, ItemReport, PENDING_FILE,
-    Policy, Refused, RemoveError, Remover, RunningApp, current_uid, full_disk_access, plausible_mac_temp,
+    Pending, Policy, Refused, RemoveError, Remover, RunningApp, current_uid, full_disk_access, plausible_mac_temp,
 };
 use blankr_ui::mac::{app_id, bundle_id, ns};
 use blankr_ui::product;
@@ -83,7 +83,10 @@ pub fn policy() -> Option<Policy> {
         id.as_str(),
         bundle.as_str(),
     ];
-    Policy::mac_with_system(&home(), user_temp().as_deref(), &own)
+    let policy = Policy::mac_with_system(&home(), user_temp().as_deref(), &own)?.with_access(disk_access());
+    // What failed before is not offered the same way again.
+    let memory = Pending::load(&pending_file(), &policy).memory();
+    Some(policy.remembering(memory))
 }
 
 fn string_for(bundle: &NSBundle, key: &str) -> Option<String> {
@@ -249,11 +252,6 @@ fn test_failure(path: &Path) -> Option<RemoveError> {
     if std::env::var_os("BLANKR_TEST_APPMGMT").is_some() && path.extension().is_some_and(|e| e == "app") {
         return Some(RemoveError::with_errno(Some(1), "Operation not permitted"));
     }
-    if std::env::var_os("BLANKR_TEST_LOCKED").is_some()
-        && path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("locked"))
-    {
-        return Some(RemoveError::with_errno(Some(13), "Permission denied"));
-    }
     let errno: i32 = std::env::var("BLANKR_TEST_REMOVE_ERRNO").ok()?.parse().ok()?;
     let granted = std::env::var("BLANKR_TEST_FDA_FILE").is_ok_and(|f| Path::new(&f).exists());
     (!granted && path.to_string_lossy().contains("/Containers/"))
@@ -294,19 +292,27 @@ pub fn open_settings(address: &str) {
     }
 }
 
-/// The name System Settings lists this program by, for the steps to follow.
+/// The name System Settings lists for Full Disk Access and App Management. macOS counts
+/// what the panel does as done by the **outermost** app around it, so this is the product's
+/// own name, also where the panel is a helper inside the app.
 pub fn program_name() -> &'static str {
-    product().panel_program
+    product().name
 }
 
-/// Shows this running program in Finder, so it can be dragged into the list.
+/// Shows in Finder the app to add to those lists: the outermost one around this program.
 pub fn reveal_program() {
     #[cfg(feature = "test-hooks")]
     {
-        eprintln!("test: would show the program in Finder");
+        eprintln!("test: would show {} in Finder", outer_app().display());
     }
     #[cfg(not(feature = "test-hooks"))]
-    reveal(Path::new(&NSBundle::mainBundle().bundlePath().to_string()));
+    reveal(&outer_app());
+}
+
+fn outer_app() -> PathBuf {
+    let bundle = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
+    let outer = bundle.ancestors().filter(|p| p.extension().is_some_and(|e| e == "app")).last();
+    outer.map(Path::to_path_buf).unwrap_or(bundle)
 }
 
 /// Starts this same program again once this one has quit: a small waiter (the fixed
@@ -363,7 +369,7 @@ impl Elevator for AdminPrompt {
         let gid = unsafe { libc::getegid() };
         let sentence = format!(
             "{} wants to move items that belong to another user or the administrator to the Trash.",
-            product().name
+            program_name()
         );
         AdminElevator::new(&home(), (uid, gid), &sentence).with_temp(user_temp().as_deref()).trash_with_password(paths)
     }
@@ -381,7 +387,7 @@ impl Elevator for AdminPrompt {
         let gid = unsafe { libc::getegid() };
         let sentence = format!(
             "{} wants to move items that belong to another user or the administrator to the Trash.",
-            product().name
+            program_name()
         );
         AdminElevator::new(&home(), (uid, gid), &sentence).with_temp(user_temp().as_deref()).trash_items(items)
     }
@@ -406,6 +412,15 @@ fn test_elevation(answer: &str, paths: &[PathBuf]) -> Result<Refused, ElevationE
                     let mut target = trash.join(name);
                     while target.exists() {
                         target.as_mut_os_string().push("-again");
+                    }
+                    // Root may move a folder its owner may not change; the stand-in has
+                    // to be allowed to first.
+                    if let Ok(meta) = fs::symlink_metadata(path)
+                        && meta.is_dir()
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = meta.permissions().mode() | 0o200;
+                        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
                     }
                     let _ = fs::rename(path, target);
                 }

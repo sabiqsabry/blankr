@@ -1,6 +1,10 @@
 //! The items that could not be removed and are still waiting: kept for the visit, and in a
 //! small file of the product's own, so they survive a restart (needed for Full Disk
 //! Access). Nothing in the file is trusted: every path is gated again when it is read back.
+//!
+//! The same file is the Cleaner's **memory**: what can never work (protected, or refused even
+//! with the password) is kept too, not shown as waiting, and handed to the scan
+//! ([`Pending::memory`]) so that it is not offered again.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,21 +44,32 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// What a person may still do something about.
+    fn waiting(&self) -> impl Iterator<Item = &Waiting> {
+        self.items.iter().filter(|w| w.reason.retryable())
+    }
+
+    /// Whether nothing is waiting. (What is only remembered does not count.)
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.waiting().count()
     }
 
-    pub fn items(&self) -> &[Waiting] {
-        &self.items
+    pub fn items(&self) -> Vec<&Waiting> {
+        self.waiting().collect()
     }
 
-    /// Notes what failed. Only what could still work later is kept; the same path is kept once.
+    /// Everything that failed and why, for the scan: see [`Policy::remembering`].
+    pub fn memory(&self) -> Vec<(PathBuf, Reason)> {
+        self.items.iter().map(|w| (w.path.clone(), w.reason.clone())).collect()
+    }
+
+    /// Notes what failed. The same path is kept once.
     pub fn record(&mut self, failures: &[Failure]) {
-        for failure in failures.iter().filter(|f| f.reason.retryable()) {
+        for failure in failures.iter().filter(|f| f.reason != Reason::Gone) {
             let item = Waiting {
                 path: failure.path.clone(),
                 size: failure.size,
@@ -64,9 +79,10 @@ impl Pending {
             match self.items.iter_mut().find(|w| w.path == item.path) {
                 Some(old) => *old = item,
                 None => {
-                    if self.items.len() < MAX_ITEMS {
-                        self.items.push(item);
+                    if self.items.len() >= MAX_ITEMS {
+                        self.items.remove(0);
                     }
+                    self.items.push(item);
                 }
             }
         }
@@ -81,31 +97,40 @@ impl Pending {
         self.items
             .retain(|w| !(tried(&w.path) && !skipped(&w.path) && !outcome.failed.iter().any(|f| f.path == w.path)));
         self.record(&outcome.failed);
-        // A failure that is not worth another try (protected) is forgotten too.
-        self.items.retain(|w| !outcome.failed.iter().any(|f| f.path == w.path && !f.reason.retryable()));
     }
 
-    /// The requests for every waiting item (a retry looks at only these).
+    /// The requests for every waiting item.
     pub fn requests(&self) -> Vec<Request> {
-        self.items.iter().map(Waiting::request).collect()
+        self.waiting().map(Waiting::request).collect()
+    }
+
+    /// What "Try again" tries: not what needs the password, which has its own button and
+    /// would only fail the same way.
+    pub fn retry_requests(&self) -> Vec<Request> {
+        self.waiting().filter(|w| w.reason != Reason::NeedsAdmin).map(Waiting::request).collect()
     }
 
     /// The requests for the items a fix would help.
     pub fn requests_for(&self, fix: Fix, os: Os) -> Vec<Request> {
-        self.items.iter().filter(|w| w.reason.fix(os) == Some(fix)).map(Waiting::request).collect()
+        self.waiting().filter(|w| w.reason.fix(os) == Some(fix)).map(Waiting::request).collect()
     }
 
     pub fn failures(&self) -> Vec<Failure> {
-        self.items.iter().map(Waiting::failure).collect()
+        self.waiting().map(Waiting::failure).collect()
     }
 
-    /// Keeps only what the gate still allows and that is still there.
+    /// Keeps only what the gate still allows and that is still there, and corrects a saved
+    /// "needs your password" where a password cannot help.
     pub fn regate(&mut self, policy: &Policy) {
         self.items.retain(|w| policy.check(&w.path, w.action).is_ok() && fs::symlink_metadata(&w.path).is_ok());
+        for item in &mut self.items {
+            item.reason = policy.refine(&item.path, item.reason.clone());
+        }
     }
 
+    /// "Dismiss": forgets what is waiting. What can never work stays remembered.
     pub fn clear(&mut self) {
-        self.items.clear();
+        self.items.retain(|w| !w.reason.retryable());
     }
 
     // The file
@@ -162,7 +187,7 @@ impl Pending {
         pending
     }
 
-    /// Writes the list, or removes the file when nothing waits. Written beside, then renamed.
+    /// Writes the list, or removes the file when there is nothing. Written beside, then renamed.
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
         if self.items.is_empty() {
             return match fs::remove_file(file) {
@@ -242,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn only_what_may_work_later_is_kept() {
+    fn what_can_never_work_is_remembered_but_not_waiting() {
         let mut p = Pending::default();
         p.record(&[
             failure("/a", Reason::Privacy),
@@ -255,6 +280,16 @@ mod tests {
         let paths: Vec<_> = p.items().iter().map(|w| w.path.to_str().unwrap()).collect();
         assert_eq!(paths, ["/a", "/b", "/e"]);
         assert_eq!(p.items()[0].reason, Reason::NeedsAdmin, "the same path is kept once, newest reason");
+        assert_eq!(p.memory().len(), 5);
+        assert_eq!(p.retry_requests().len(), 1, "the password ones have their own button");
+        // Dismiss does not forget what can never work.
+        p.clear();
+        assert_eq!((p.len(), p.memory().len()), (0, 2));
+        // And that memory survives the file.
+        let mut saved = Pending::default();
+        saved.record(&[failure(&abs("/c"), Reason::SystemProtected), failure(&abs("/d"), Reason::Kept("no".into()))]);
+        let back = Pending::from_text(&saved.to_text());
+        assert_eq!((back.len(), back.memory().len()), (0, 2));
     }
 
     #[test]
@@ -281,7 +316,7 @@ mod tests {
         outcome.gone.push("/c".into());
         p.apply(&[req("/c")], &outcome);
         assert_eq!(p.len(), 2);
-        // Found to be protected: forgotten, not nagged about.
+        // Found to be protected: remembered, not nagged about.
         let mut outcome = Outcome::default();
         outcome.failed.push(failure("/d", Reason::SystemProtected));
         p.apply(&[req("/d")], &outcome);

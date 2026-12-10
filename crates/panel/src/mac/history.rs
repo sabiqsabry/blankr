@@ -17,7 +17,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSData, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSSize};
 
-use super::app::{App, Choice};
+use super::app::{App, Choice, PasteProblem};
+use super::permissions::{Accessibility, Watch};
 use super::system;
 use super::window::WIDTH;
 
@@ -25,6 +26,8 @@ const SEARCH: f64 = 40.0;
 const FOOTER: f64 = 28.0;
 const ROW: f64 = 40.0;
 const IMAGE_ROW: f64 = 56.0;
+/// Room around the words and button of the "not pasted" message.
+const WARNING_PADDING: f64 = 8.0;
 
 /// What the area shows instead of a list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +139,13 @@ define_class!(
             });
         }
 
+        #[unsafe(method(blankrAllowPasting:))]
+        fn allow_pasting(&self, _sender: Option<&AnyObject>) {
+            // Lists this program in System Settings if macOS has not done so yet.
+            Accessibility::request_once();
+            Accessibility::open_settings();
+        }
+
         #[unsafe(method(blankrNoticeButton:))]
         fn notice_button(&self, _sender: Option<&AnyObject>) {
             super::with(|app| {
@@ -178,6 +188,13 @@ pub struct HistoryView {
     table: Retained<NSTableView>,
     notice: Retained<NSTextField>,
     notice_button: Retained<objc2_app_kit::NSButton>,
+    /// Why the last pick was only copied.
+    warning: Retained<Backdrop>,
+    warning_text: Retained<NSTextField>,
+    warning_button: Retained<objc2_app_kit::NSButton>,
+    warning_close: Retained<IconButton>,
+    /// Notices the permission being given while the message is up.
+    watch: RefCell<Option<Watch>>,
     count: Retained<NSTextField>,
     clear: Retained<IconButton>,
     confirming_clear: Cell<bool>,
@@ -255,6 +272,32 @@ impl HistoryView {
         };
         view.addSubview(&notice_button);
 
+        let warning = Backdrop::new(None, &[Edge::Top]);
+        warning.setHidden(true);
+        let warning_text = NSTextField::wrappingLabelWithString(&ns(""), mtm());
+        warning_text.setFont(Some(&font(12.0, regular)));
+        warning_text.setTextColor(Some(&NSColor::systemOrangeColor()));
+        warning_text.setSelectable(false);
+        warning.addSubview(&warning_text);
+        // SAFETY: the list object implements the action and lives as long as the button.
+        let warning_button = unsafe {
+            objc2_app_kit::NSButton::buttonWithTitle_target_action(
+                &ns("Open Accessibility Settings"),
+                Some(&list),
+                Some(sel!(blankrAllowPasting:)),
+                mtm(),
+            )
+        };
+        warning.addSubview(&warning_button);
+        let warning_close = IconButton::new(Style::tool(1.0), "Hide this message", || {
+            blankr_ui::mac::after(0.0, || {
+                super::with(App::dismiss_paste_problem);
+            });
+        });
+        warning_close.set_symbol("xmark", 9.0, semibold);
+        warning.addSubview(&warning_close);
+        view.addSubview(&warning);
+
         let footer = Backdrop::new(None, &[Edge::Top]);
         footer.setFrame(rect(0.0, height - FOOTER, WIDTH, FOOTER));
         let count = label("", &font(11.0, regular), &NSColor::tertiaryLabelColor());
@@ -275,6 +318,11 @@ impl HistoryView {
             table,
             notice,
             notice_button,
+            warning,
+            warning_text,
+            warning_button,
+            warning_close,
+            watch: RefCell::new(None),
             count,
             clear,
             confirming_clear: Cell::new(false),
@@ -314,8 +362,44 @@ impl HistoryView {
         !self.search.stringValue().to_string().is_empty()
     }
 
+    /// Shows or removes the message about a pick that was not pasted, below the list.
+    fn show_warning(&self, app: &App) {
+        let problem = app.paste_problem();
+        let height = super::window::HEIGHT - 44.0;
+        let mut taken = 0.0;
+        if let Some(problem) = &problem {
+            let width = WIDTH - 20.0 - 24.0;
+            self.warning_text.setStringValue(&ns(&problem.explain()));
+            self.warning_text.setPreferredMaxLayoutWidth(width);
+            let text = self.warning_text.fittingSize().height.ceil();
+            self.warning_text.setFrame(rect(10.0, WARNING_PADDING, width, text));
+            self.warning_close.setFrame(rect(WIDTH - 28.0, 4.0, 22.0, 22.0));
+            taken = text + 2.0 * WARNING_PADDING;
+            let allow = *problem == PasteProblem::Permission;
+            self.warning_button.setHidden(!allow);
+            if allow {
+                let button = self.warning_button.fittingSize().width + 12.0;
+                self.warning_button.setFrame(rect(6.0, taken - 4.0, button, 28.0));
+                taken += 28.0;
+            }
+        }
+        self.warning.setHidden(problem.is_none());
+        self.warning.setFrame(rect(0.0, height - FOOTER - taken, WIDTH, taken));
+        self.scroll.setFrame(rect(0.0, SEARCH, WIDTH, height - SEARCH - FOOTER - taken));
+        let waiting = problem == Some(PasteProblem::Permission);
+        if !waiting {
+            self.watch.take();
+        } else if self.watch.borrow().is_none() {
+            let watch = Accessibility::watch(|_| {
+                super::with(App::refresh_history);
+            });
+            *self.watch.borrow_mut() = Some(watch);
+        }
+    }
+
     /// Forgets the loaded entries while the panel is closed.
     pub fn release(&self) {
+        self.watch.take();
         self.shown.borrow_mut().clear();
         self.items.borrow_mut().clear();
         self.items.borrow_mut().shrink_to_fit();
@@ -333,6 +417,7 @@ impl HistoryView {
         });
         *self.items.borrow_mut() = items;
         self.confirming_clear.set(false);
+        self.show_warning(app);
         self.filter_and_show(app, selected);
     }
 

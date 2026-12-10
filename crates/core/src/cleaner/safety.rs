@@ -9,7 +9,12 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use super::access::{Os, Reason, classify, facts_for, is_os_protected, is_sip_path, is_user_locked, protection_flags};
+use std::sync::Arc;
+
+use super::access::{
+    Access, Os, Reason, classify, facts_for, is_os_protected, is_sip_path, is_user_locked, protection_flags,
+};
+use super::gate::{Disk, RealDisk};
 
 /// What is done to an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +163,13 @@ const PROTECTED: &[&str] = &[
     "connecteddevices",
     "crashdumps",
     "wer",
+    // Apple's own caches that are not named "com.apple.": macOS guards some of them even
+    // from their owner and from the administrator, and the system looks after all of them.
+    "cloudkit",
+    "familycircle",
+    "familycircled",
+    "geoservices",
+    "passkit",
 ];
 
 const SUFFIXES: &[&str] = &[".plist", ".app", ".savedstate", ".binarycookies"];
@@ -173,12 +185,61 @@ pub struct Policy {
     os: Os,
     /// Folders shared by every user (`/Library/...`): what is in them needs a password.
     system: Vec<PathBuf>,
+    /// Whether this program has Full Disk Access now.
+    access: Access,
+    /// What failed before, and why, so that it is not offered the same way again.
+    memory: Vec<(PathBuf, Reason)>,
+    disk: Arc<dyn Disk>,
 }
 
 impl Policy {
     pub fn new(roots: Vec<Root>, own: &[&str], uid: Option<u32>) -> Policy {
         let own = own.iter().map(|n| n.trim_end_matches('.').to_lowercase()).filter(|n| !n.is_empty()).collect();
-        Policy { roots, own, uid, home: PathBuf::new(), os: Os::current(), system: Vec::new() }
+        Policy {
+            roots,
+            own,
+            uid,
+            home: PathBuf::new(),
+            os: Os::current(),
+            system: Vec::new(),
+            access: Access::Unknown,
+            memory: Vec::new(),
+            disk: Arc::new(RealDisk),
+        }
+    }
+
+    /// Whether Full Disk Access is on for this program, as just checked.
+    pub fn with_access(mut self, access: Access) -> Policy {
+        self.access = access;
+        self
+    }
+
+    /// What failed before (path and reason).
+    pub fn remembering(mut self, memory: Vec<(PathBuf, Reason)>) -> Policy {
+        self.memory = memory;
+        self
+    }
+
+    /// Another way of asking the disk, for tests.
+    pub fn with_disk(mut self, disk: Arc<dyn Disk>) -> Policy {
+        self.disk = disk;
+        self
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    pub fn uid(&self) -> Option<u32> {
+        self.uid
+    }
+
+    pub(crate) fn disk(&self) -> &dyn Disk {
+        &*self.disk
+    }
+
+    pub fn remembered(&self, path: &Path) -> Option<&Reason> {
+        self.memory.iter().find(|(p, _)| p == path).map(|(_, r)| r)
     }
 
     /// [`mac`](Self::mac), and also the system-wide folders under `/Library`, for exact
@@ -209,8 +270,30 @@ impl Policy {
 
     /// Reads the disk to say why a removal that was allowed still failed.
     pub fn diagnose(&self, path: &Path, errno: Option<i32>, message: &str) -> Reason {
-        let facts = facts_for(path, errno, message, self.uid);
+        let facts = self.facts(path, errno, message);
         classify(self.os, path, &self.home, &facts)
+    }
+
+    /// What the disk says about an item that could not be removed.
+    pub(crate) fn facts(&self, path: &Path, errno: Option<i32>, message: &str) -> super::access::Facts {
+        let mut facts = facts_for(path, errno, message, self.uid);
+        facts.full_access = self.access == Access::Granted;
+        if self.os == Os::Mac {
+            let folder = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+            let answers = [
+                path.parent().map(|p| self.disk.may_write(p)),
+                folder.then(|| self.disk.may_write(path)),
+                folder.then(|| self.disk.list(path)),
+            ];
+            for error in answers.into_iter().flatten().filter_map(Result::err) {
+                match error.raw_os_error() {
+                    Some(1) => facts.private = true,
+                    Some(13) => facts.blocked = true,
+                    _ => {}
+                }
+            }
+        }
+        facts
     }
 
     /// The macOS rules for this home folder. `own` lists the names of this program's own
@@ -436,13 +519,13 @@ fn starts_with(inner: &Path, outer: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn owner(meta: &fs::Metadata) -> Option<u32> {
+pub(crate) fn owner(meta: &fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     Some(meta.uid())
 }
 
 #[cfg(not(unix))]
-fn owner(_meta: &fs::Metadata) -> Option<u32> {
+pub(crate) fn owner(_meta: &fs::Metadata) -> Option<u32> {
     None
 }
 
@@ -838,7 +921,8 @@ mod tests {
         assert_eq!(p.diagnose(&container, Some(2), "No such file"), Reason::Gone);
         assert_eq!(p.diagnose(&container, Some(16), "busy"), Reason::InUse);
         let cache = tree.home_file("Library/Caches/com.foo.Bar/x", b"x").parent().unwrap().to_path_buf();
-        assert_eq!(p.diagnose(&cache, Some(13), "Permission denied"), Reason::NeedsAdmin);
+        // The user's own, with nothing in the way on the disk: a password would not help.
+        assert!(matches!(p.diagnose(&cache, Some(13), "Permission denied"), Reason::Other(_)));
         assert!(matches!(p.diagnose(&cache, None, "mystery"), Reason::Other(m) if m == "mystery"));
         // Somebody else's, whatever the number says.
         let theirs = Policy::new(p.roots().to_vec(), &[], current_uid().map(|u| u.wrapping_add(1)));

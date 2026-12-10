@@ -24,6 +24,8 @@ use super::page::{Label, Style, paint_label, plain, set_font, set_text, text};
 
 const SEARCH: f64 = 40.0;
 const FOOTER: f64 = 28.0;
+/// The height of the "not pasted" message: room for four lines.
+const WARNING: f64 = 74.0;
 const ROW: f64 = 40.0;
 const IMAGE_ROW: f64 = 56.0;
 /// The list's identifier, by which Windows asks it for row heights.
@@ -97,6 +99,9 @@ pub struct HistoryView {
     notice: Surface,
     message_text: HWND,
     notice_button: Button,
+    /// Why the last pick was only copied.
+    warning: Surface,
+    warning_text: HWND,
     footer: Surface,
     count: HWND,
     clear: Button,
@@ -243,6 +248,17 @@ impl HistoryView {
             });
         });
 
+        let warning = Surface::new(
+            view.hwnd,
+            |canvas| {
+                canvas.fill(canvas.bounds(), window_fill());
+                canvas.fill(RECT { bottom: 1, ..canvas.bounds() }, themed(SEPARATOR));
+            },
+            |_, _, _, _| None,
+        );
+        let warning_text = text(warning.hwnd, "", Style::new(12.0, themed(DANGER), plain()), Align::Left);
+        show(warning.hwnd, false);
+
         let footer = Surface::new(
             view.hwnd,
             |canvas| {
@@ -264,6 +280,8 @@ impl HistoryView {
             notice,
             message_text,
             notice_button,
+            warning,
+            warning_text,
             footer,
             count,
             clear,
@@ -295,7 +313,25 @@ impl HistoryView {
         set_label_font(self.count, Font::ui(11.0 * scale));
         move_window(self.count, px(10.0), px(7.0), px(260.0), px(16.0));
         self.clear.place(width - px(104.0), px(3.0), px(96.0), px(22.0));
+        set_label_font(self.warning_text, Font::ui(12.0 * scale));
         self.apply_colors();
+    }
+
+    /// Shows or removes the message about a pick that was not pasted, below the list.
+    fn show_warning(&self, app: &App) {
+        let problem = app.paste_problem();
+        let scale = self.scale.get();
+        let px = |v: f64| (v * scale).round() as i32;
+        let (width, height) = client_size(self.view.hwnd);
+        let (top, bottom) = (px(SEARCH), px(FOOTER));
+        let taken = if problem.is_some() { px(WARNING) } else { 0 };
+        if let Some(problem) = problem {
+            set_text(self.warning_text, problem.explain());
+        }
+        move_window(self.list, px(4.0), top, width - px(4.0), (height - top - bottom - taken).max(0));
+        move_window(self.warning.hwnd, 0, height - bottom - taken, width, taken);
+        move_window(self.warning_text, px(10.0), px(7.0), width - px(20.0), (taken - px(10.0)).max(0));
+        show(self.warning.hwnd, problem.is_some());
     }
 
     pub fn apply_colors(&self) {
@@ -303,6 +339,7 @@ impl HistoryView {
         set_colors(self.list, themed(TEXT), solid());
         set_colors(self.message_text, themed(SECONDARY_TEXT), plain());
         set_colors(self.count, themed(TERTIARY_TEXT), plain());
+        set_colors(self.warning_text, themed(DANGER), plain());
         style_scrollbars(self.list);
     }
 
@@ -356,6 +393,7 @@ impl HistoryView {
         });
         *self.items.borrow_mut() = items;
         self.confirming_clear.set(false);
+        self.show_warning(app);
         self.filter_and_show(app, selected);
     }
 

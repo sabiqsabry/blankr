@@ -100,6 +100,8 @@ pub struct Settings {
     pub max_items: u32,
     /// Days an unpinned entry is kept; 0 keeps it until the limit pushes it out.
     pub keep_days: u32,
+    /// Choosing an entry also pastes it where you were typing. On for new installations;
+    /// what is already saved is kept.
     pub paste_automatically: bool,
     pub skip_sensitive: bool,
     /// Application identifiers (bundle ids, or executable names on Windows).
@@ -155,7 +157,7 @@ impl Default for Settings {
             paused: false,
             max_items: 200,
             keep_days: 0,
-            paste_automatically: false,
+            paste_automatically: true,
             skip_sensitive: true,
             excluded_apps: default_excluded_apps(),
             ignore_patterns: Vec::new(),
@@ -192,7 +194,10 @@ mod tests {
     #[test]
     fn defaults_are_private_and_older_files_still_load() {
         let s = Settings::default();
-        assert!(!s.clipboard_enabled && s.skip_sensitive && !s.paste_automatically);
+        assert!(!s.clipboard_enabled && s.skip_sensitive && s.paste_automatically);
+        // Somebody's saved choice survives the change of default.
+        let off: Settings = serde_json::from_str(r#"{"paste_automatically": false}"#).unwrap();
+        assert!(!off.paste_automatically);
         assert!(!s.excluded_apps.is_empty());
         let partial: Settings = serde_json::from_str(r#"{"max_items": 50, "unknown": 1}"#).unwrap();
         assert_eq!(partial.max_items, 50);

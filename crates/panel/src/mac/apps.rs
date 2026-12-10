@@ -12,13 +12,14 @@
 //! - `start_background` (called once at start-up) resumes "Quit Apps on Close" if it was on.
 //!
 //! What is decided (grouping, ordering, wording, when to quit) lives in
-//! `blankr_core::apps`; `read.rs` reads the Mac; `close.rs` is the watcher.
+//! `blankr_core::apps`; `read.rs` and `windows.rs` read the Mac; `close.rs` is the watcher.
 
 mod ax;
 mod close;
 mod memory;
 mod pressure;
 mod read;
+mod windows;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -88,6 +89,16 @@ define_class!(
         fn keep(&self, sender: &NSMenuItem) {
             let pid = sender.tag() as i32;
             with_inner(|i| i.toggle_keep(pid));
+        }
+
+        #[unsafe(method(blankrAppsAllow:))]
+        fn allow(&self, _sender: &NSMenuItem) {
+            Accessibility::open_settings();
+        }
+
+        #[unsafe(method(blankrAppsFix:))]
+        fn fix(&self, _sender: &NSMenuItem) {
+            Accessibility::repair();
         }
 
         #[unsafe(method(blankrAppsAdd:))]
@@ -237,9 +248,9 @@ impl AppsView {
         let allow = IconButton::new(
             Style::tool(1.0),
             &Accessibility::explain(
-                "Quit Apps on Close works best with the Accessibility permission: it can then ask an app whether it still has a window, and quit it sooner.",
+                "Quit Apps on Close works without the Accessibility permission; with it, each app is also asked about its windows before it is quit.",
             ),
-            Accessibility::open_settings,
+            || with_inner(|i| i.pop_permission_menu()),
         );
         allow.set_text("Allow\u{2026}", &font(11.0, regular), &NSColor::labelColor());
         allow.setHidden(true);
@@ -679,6 +690,24 @@ impl Inner {
         card.addSubview(&quit);
 
         Row { card, sub, percent, size, keep: keep_item, menu }
+    }
+
+    /// Under "Allow…": the system's list, or starting over when the switch there is on and
+    /// macOS still says no.
+    fn pop_permission_menu(&self) {
+        let menu = NSMenu::new(mtm());
+        menu.setAutoenablesItems(false);
+        let entries =
+            [("Open Accessibility Settings", sel!(blankrAppsAllow:)), ("Fix Permission", sel!(blankrAppsFix:))];
+        for (title, action) in entries {
+            // SAFETY: the target implements these actions and lives as long as the page.
+            unsafe {
+                menu.addItemWithTitle_action_keyEquivalent(&ns(title), Some(action), &ns(""))
+                    .setTarget(Some(&self.target));
+            }
+        }
+        let at = NSPoint::new(0.0, self.allow.bounds().size.height);
+        menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(&self.allow));
     }
 
     fn pop_row_menu(&self, pid: i32) {

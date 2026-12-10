@@ -50,7 +50,7 @@ Status of each feature. Update this when something is verified.
 | Clipboard history: text, images, files | ✓ | ✓ (private clipboard) | ✓ | Real apps |
 | Skipping private copies, secrets, excluded apps | ✓ | ✓ | private mark and token | Password managers |
 | Search, pins, limits, retention, clearing | ✓ | ✓ | | |
-| Paste straight into the previous app | | | | Both |
+| Paste straight into the previous app | ✓ (settings default, closing rules) | | text into a test window's focused field, by a real click | Real apps, both; an app run as administrator on Windows |
 | Global shortcuts | ✓ (wording) | registration | | Pressing them, both |
 | Open at login | | ✓ | | Signing in again, both |
 | Glass over the whole editor and panel: live slider, both programs, saved | ✓ (tint levels) | ✓ | saved, solid black and white, even tint (the machine shows no frosted material) | **How it looks and reads on a real Windows 11 PC**; an older Mac |

@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use blankr_core::cleaner::{
-    Access, Action, AppIdentity, Category, Class, Context, Failure, Fix, Found, Location, Os, Outcome, Pending, Phase,
-    Reason, Request, Scan, Size, Skipped, Summary, Tick, authenticate, clean, confirm_apps, confirm_clutter,
+    Access, Action, AppIdentity, Category, Class, Context, Failure, Fix, Found, Gate, Location, Os, Outcome, Pending,
+    Phase, Reason, Request, Scan, Size, Skipped, Summary, Tick, authenticate, clean, confirm_apps, confirm_clutter,
     find_leftovers, format_size, mac_places, mac_system_places, measure, merge_found, review_requests, scan_mac,
     scan_mac_only, selected_bytes, share, summarize, unique_ids, unlock_and_clean, waiting_text,
 };
@@ -73,6 +73,8 @@ const HERO_H: f64 = 66.0;
 const TIGHT: f64 = 5.0;
 /// A collapsed category row, and an item row inside an open one.
 const HEAD: f64 = 40.0;
+/// A category before it has been read: a symbol and a name.
+const PREVIEW: f64 = 32.0;
 const ROW: f64 = 26.0;
 /// Items an opened category shows before "Show all".
 const FIRST_ITEMS: usize = 6;
@@ -218,7 +220,7 @@ impl Act {
             Act::NotNow => "Not now",
             Act::TryAgain | Act::TryWaiting => "Try again",
             Act::Password => "Remove with password\u{2026}",
-            Act::ScanSkipped => "Scan skipped folders",
+            Act::ScanSkipped => "Scan again",
             Act::DismissWaiting => "Dismiss",
         }
     }
@@ -244,7 +246,9 @@ struct Review {
     /// Folders that could not be read because macOS keeps them private.
     skipped: Skipped,
     /// Why the application itself can't be moved from here.
-    app_note: Option<&'static str>,
+    app_note: Option<String>,
+    /// Why the app could not be removed the last time, when trying again may still work.
+    last_time: Option<String>,
     running: bool,
     state: ReviewState,
 }
@@ -276,6 +280,8 @@ struct State {
     entries: Vec<Entry>,
     /// What could not be removed and is still waiting (also saved to a file).
     pending: Pending,
+    /// What the report on screen listed as still there, when a button on it started the job.
+    carried: HashSet<PathBuf>,
     /// Which cards are open.
     expanded: HashSet<CardId>,
     /// Which open categories list all their items, not only the first few.
@@ -293,6 +299,8 @@ struct State {
 }
 
 enum Row {
+    /// Nothing to show: a mark, a title and one short line, in the middle.
+    Empty(&'static str, &'static str),
     /// A sentence in bold, wrapping.
     Title(String),
     Actions(Vec<Act>),
@@ -328,12 +336,25 @@ enum Slot {
 enum Event {
     Apps(Vec<AppInfo>, Vec<String>),
     Size(PathBuf, u64),
-    Leftovers { found: Vec<Found>, skipped: Skipped, app_note: Option<&'static str>, locked_app: bool },
-    MoreLeftovers { found: Vec<Found>, skipped: Skipped, dirs: Vec<PathBuf> },
+    Leftovers {
+        found: Vec<Found>,
+        skipped: Skipped,
+        app_note: Option<String>,
+        last_time: Option<String>,
+        locked_app: bool,
+    },
+    MoreLeftovers {
+        found: Vec<Found>,
+        skipped: Skipped,
+        dirs: Vec<PathBuf>,
+    },
     Progress(Category),
     Phase(Phase),
     Scanned(Scan),
-    Rescanned { scan: Scan, dirs: Vec<PathBuf> },
+    Rescanned {
+        scan: Scan,
+        dirs: Vec<PathBuf>,
+    },
     Removed(Outcome, Vec<Request>),
 }
 
@@ -600,6 +621,9 @@ impl Hero {
         bar.setFrame(rect(14.0, HERO_H - 13.0, CELL_NOMINAL - 28.0, 6.0));
         bar.setHidden(true);
         card.addSubview(&bar);
+        let segments = cards::Segments::new();
+        segments.setHidden(true);
+        card.addSubview(&segments);
         let primary = button("", sel!(blankrPrimary:), list);
         primary.setControlSize(NSControlSize::Regular);
         card.addSubview(&primary);
@@ -623,7 +647,7 @@ impl Hero {
         card.addSubview(&secondary);
         primary.setAccessibilityIdentifier(Some(&ns("cleaner-primary")));
         secondary.setAccessibilityIdentifier(Some(&ns("cleaner-secondary")));
-        Hero { card, big, caption, info, bar, primary, lock, badge, count, secondary }
+        Hero { card, big, caption, info, bar, segments, primary, lock, badge, count, secondary }
     }
 }
 
@@ -635,6 +659,8 @@ struct Hero {
     /// What the Cleaner does, on demand (a tooltip), instead of a paragraph.
     info: Retained<NSButton>,
     bar: Retained<NSProgressIndicator>,
+    /// How much of what was found is ticked, by category.
+    segments: Retained<cards::Segments>,
     primary: Retained<NSButton>,
     /// Removes what needs the Mac's password, with the number of such items on it.
     lock: Retained<NSButton>,
@@ -803,6 +829,7 @@ impl CleanerView {
                 clutter: Clutter { state: ClutterState::Idle, scan: Scan::default() },
                 entries: Vec::new(),
                 pending,
+                carried: HashSet::new(),
                 expanded: HashSet::new(),
                 more: HashSet::new(),
                 status: String::new(),
@@ -924,21 +951,19 @@ impl Inner {
                 }
                 self.reload_soon();
             }
-            #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
-            Event::Leftovers { mut found, skipped, app_note, locked_app } => {
-                #[cfg(feature = "test-hooks")]
-                found.iter_mut().filter(|f| test_locked(&f.name)).for_each(|f| f.locked = true);
+            Event::Leftovers { found, skipped, app_note, last_time, locked_app } => {
                 {
                     let mut state = self.state.borrow_mut();
                     let Some(review) = state.review.as_mut() else { return };
                     review.found = found;
                     review.skipped = skipped;
-                    review.app_note = app_note;
+                    review.last_time = last_time;
                     if app_note.is_some()
                         && let Some(first) = review.found.first_mut()
                     {
                         first.selected = false;
                     }
+                    review.app_note = app_note;
                     if locked_app && let Some(first) = review.found.first_mut() {
                         first.locked = true;
                     }
@@ -967,16 +992,14 @@ impl Inner {
                 };
                 self.render_chrome();
             }
-            #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
-            Event::Scanned(mut scan) => {
-                #[cfg(feature = "test-hooks")]
-                mark_test_locks(&mut scan);
+            Event::Scanned(scan) => {
                 {
                     let mut state = self.state.borrow_mut();
                     state.clutter.scan = scan;
                     state.clutter.state = ClutterState::Results;
                 }
                 self.render();
+                self.fade_in();
             }
             Event::Rescanned { scan, dirs } => {
                 {
@@ -993,12 +1016,14 @@ impl Inner {
                     if let Err(e) = state.pending.save(&native::pending_file()) {
                         eprintln!("saving the list of waiting items failed: {e}");
                     }
-                    // Still waiting from before, and not part of this try.
+                    // Still there from the report this try was started from, and not part of
+                    // it. What waits from elsewhere is not mixed into this report.
+                    let carried = std::mem::take(&mut state.carried);
                     let others: Vec<Failure> = state
                         .pending
                         .failures()
                         .into_iter()
-                        .filter(|f| !attempted.iter().any(|r| r.path == f.path))
+                        .filter(|f| carried.contains(&f.path) && !attempted.iter().any(|r| r.path == f.path))
                         .collect();
                     let mut summary =
                         summarize(&outcome, attempted.len(), BIN, Os::Mac, native::program_name(), &others);
@@ -1093,6 +1118,7 @@ impl Inner {
             found: Vec::new(),
             skipped: Skipped::default(),
             app_note: None,
+            last_time: None,
             running,
             state: ReviewState::Loading,
         });
@@ -1109,9 +1135,19 @@ impl Inner {
             found.insert(0, Found::app(app.path.clone(), bytes));
             // An app that belongs to somebody else is removed with the password, not skipped.
             let refusal = policy.authorize(&app.path, Action::Trash).err();
-            let locked_app = refusal == Some(blankr_core::cleaner::Refusal::NotYours);
-            let app_note = refusal.filter(|_| !locked_app).map(|r| r.text());
-            post(Slot::Task, generation, Event::Leftovers { found, skipped, app_note, locked_app });
+            let not_yours = refusal == Some(blankr_core::cleaner::Refusal::NotYours);
+            let gate = policy.gate(&app.path);
+            let before = policy.remembered(&app.path);
+            let app_note = match refusal.filter(|_| !not_yours) {
+                Some(refusal) => Some(refusal.text().to_owned()),
+                None if gate == Gate::Never => {
+                    Some(before.map_or_else(|| "macOS protects this app.".to_owned(), |r| r.text(Os::Mac)))
+                }
+                None => None,
+            };
+            let last_time = before.filter(|r| app_note.is_none() && r.retryable()).map(|r| r.text(Os::Mac));
+            let locked_app = app_note.is_none() && (not_yours || gate == Gate::Password);
+            post(Slot::Task, generation, Event::Leftovers { found, skipped, app_note, last_time, locked_app });
         });
         self.start_quit_timer_if_running();
     }
@@ -1310,6 +1346,8 @@ impl Inner {
     /// Shows "Removing..." wherever the last report was.
     fn begin_job(&self) {
         let mut state = self.state.borrow_mut();
+        state.carried =
+            self.current_report(&state).map(|r| r.still.iter().map(|f| f.path.clone()).collect()).unwrap_or_default();
         let in_review = state.section == Section::Apps && state.review.is_some();
         if in_review {
             if let Some(review) = state.review.as_mut() {
@@ -1321,7 +1359,8 @@ impl Inner {
         }
     }
 
-    /// Reads again only the folders that were skipped, and merges what is found.
+    /// Reads again only the folders that were skipped, and merges what is found. Where the
+    /// gap is private items rather than whole folders, everything is read again.
     fn scan_skipped(&self) {
         let Some(policy) = native::policy() else { return };
         let (reviewing, dirs, app) = {
@@ -1333,8 +1372,18 @@ impl Inner {
             };
             (reviewing, dirs, state.review.as_ref().map(|r| (r.app.clone(), state.installed_ids.clone())))
         };
-        if dirs.is_empty() {
+        if reviewing && (dirs.is_empty() || self.state.borrow().review.as_ref().is_some_and(has_private)) {
+            let index = {
+                let state = self.state.borrow();
+                state.review.as_ref().and_then(|r| state.apps.iter().position(|a| a.info.path == r.app.path))
+            };
+            if let Some(index) = index {
+                self.open_review(index);
+            }
             return;
+        }
+        if dirs.is_empty() {
+            return self.start_scan();
         }
         let (home, temp) = (native::home(), native::user_temp());
         let (generation, cancel) = self.start(Slot::Task);
@@ -1372,17 +1421,18 @@ impl Inner {
 
     // Permission help
 
-    /// Looks again, quietly, while the user is being guided. True if something changed.
+    /// Looks again, quietly, whether Full Disk Access is on, so that it shows as on after a
+    /// restart too. True if something changed.
     fn recheck_access(&self) -> bool {
         let stage = self.state.borrow().stage.clone();
-        if !matches!(stage, Stage::Asked | Stage::NeedsRestart) {
-            return false;
-        }
-        if native::disk_access() == Access::Granted {
-            self.state.borrow_mut().stage = Stage::Granted;
-            return true;
-        }
-        false
+        let granted = native::disk_access() == Access::Granted;
+        let next = match stage {
+            Stage::Idle | Stage::Asked | Stage::NeedsRestart if granted => Stage::Granted,
+            Stage::Granted if !granted => Stage::Idle,
+            _ => return false,
+        };
+        self.state.borrow_mut().stage = next;
+        true
     }
 
     fn act(&self, act: Act) {
@@ -1627,8 +1677,9 @@ impl Inner {
                 // else (none, or mixed) becomes all.
                 let class = CLASSES.get((tag - REVIEW_GROUP_TAG) as usize).copied();
                 if let (Some(class), Some(review)) = (class, state.review.as_mut()) {
-                    let all = review.found.iter().filter(|f| f.class == class).any(|f| !f.selected);
-                    review.found.iter_mut().filter(|f| f.class == class).for_each(|f| f.selected = all);
+                    let mine = |f: &&Found| f.class == class && !f.private;
+                    let all = review.found.iter().filter(mine).any(|f| !f.selected);
+                    review.found.iter_mut().filter(|f| f.class == class && !f.private).for_each(|f| f.selected = all);
                 }
             } else if tag >= GROUP_TAG {
                 let cat = (tag - GROUP_TAG) as usize;
@@ -1845,21 +1896,37 @@ impl Inner {
                 let selected = totals.to_trash_bytes + totals.delete_bytes;
                 big = size(selected);
                 let found = clutter.scan.found_bytes();
-                caption = if totals.to_trash_count + totals.delete_count == 0 {
+                caption = if found == 0 && clutter.scan.categories.iter().all(|c| c.items.is_empty()) {
+                    "Nothing found".to_owned()
+                } else if totals.to_trash_count + totals.delete_count == 0 {
                     format!("Nothing ticked \u{b7} {} found", size(found))
                 } else if totals.delete_count > 0 && totals.to_trash_count == 0 {
                     "deleted for good from the Trash".to_owned()
                 } else {
                     format!("of {} found", size(found))
                 };
-                tip = "Ticked items are moved to the Trash. Items with a lock belong to another user or the administrator: macOS asks for your password or Touch ID. This frees disk space only.".to_owned();
+                tip = "Ticked items are moved to the Trash. A lock means macOS asks for your password or Touch ID. This frees disk space only.".to_owned();
+                // What would otherwise be paragraphs under the list.
+                let scan = &clutter.scan;
+                if scan.left_in_bin > 0 {
+                    tip.push_str(&format!(
+                        "\n\n{} in the Trash can't be emptied from here. Finder can empty the Trash.",
+                        plural_items(scan.left_in_bin)
+                    ));
+                }
+                if let Some(text) = scan.skipped.text("macOS").filter(|_| scan.skipped.dirs.is_empty()) {
+                    tip.push_str(&format!("\n\n{text}"));
+                }
                 if matches!(clutter.state, ClutterState::Confirm(..)) {
                     let permanent_only =
                         matches!(&clutter.state, ClutterState::Confirm(title, _) if title.starts_with("Empty"));
                     primary = Some((if permanent_only { "Empty Trash" } else { "Clean" }.to_owned(), true));
                     secondary = Some("Cancel");
                 } else {
-                    primary = Some(("Clean\u{2026}".to_owned(), totals.to_trash_count + totals.delete_count > 0));
+                    // With nothing found there is nothing a greyed button would explain.
+                    if clutter.scan.categories.iter().any(|c| !c.items.is_empty()) {
+                        primary = Some(("Clean\u{2026}".to_owned(), totals.to_trash_count + totals.delete_count > 0));
+                    }
                     secondary = Some("Rescan");
                 }
             }
@@ -1895,6 +1962,22 @@ impl Inner {
             }
         }
         let locked = self.password_count(state);
+        let parts: Vec<(f64, Retained<NSColor>)> = match &clutter.state {
+            ClutterState::Results | ClutterState::Confirm(..) => {
+                let found = clutter.scan.found_bytes().max(1) as f64;
+                clutter
+                    .scan
+                    .categories
+                    .iter()
+                    .map(|c| (c.selected().1 as f64 / found, category_look(c.category).tint))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let has_parts = matches!(clutter.state, ClutterState::Results | ClutterState::Confirm(..))
+            && clutter.scan.found_bytes() > 0;
+        hero.segments.setHidden(!has_parts);
+        hero.segments.set(parts);
         hero.big.setStringValue(&ns(&big));
         hero.caption.setStringValue(&ns(&caption));
         hero.caption.setToolTip(Some(&ns(full.as_deref().unwrap_or(&caption))));
@@ -1959,6 +2042,7 @@ impl Inner {
         hero.info.setFrame(rect(14.0 + text + 6.0, 13.0, 16.0, 16.0));
         hero.info.setHidden(!has_tip || text + 24.0 > room);
         hero.bar.setFrame(rect(14.0, HERO_H - 13.0, width - 28.0, 6.0));
+        hero.segments.setFrame(rect(14.0, HERO_H - 11.0, width - 28.0, 5.0));
     }
 
     /// Opens or closes the rest of a category's items.
@@ -2015,6 +2099,18 @@ impl Inner {
                 self.render();
             }
         }
+    }
+
+    /// Fades the list in once, so that new results do not just appear. Core Animation does
+    /// it; nothing runs afterwards, and nothing at all for someone who asked for less motion.
+    fn fade_in(&self) {
+        if reduce_motion() || blankr_ui::mac::offscreen() {
+            return;
+        }
+        self.scroll.setAlphaValue(0.0);
+        // SAFETY: the animator proxy takes the same messages as the view it stands for.
+        let proxy: Retained<NSScrollView> = unsafe { msg_send![&*self.scroll, animator] };
+        proxy.setAlphaValue(1.0);
     }
 
     /// Shows the report. In the Clutter section the cards that were being cleaned slide away
@@ -2119,27 +2215,29 @@ impl Inner {
                     }
                     out.push(Row::Card(CardId::Class(class)));
                     if class == Class::App
-                        && let Some(why) = review.app_note
+                        && let Some(why) = &review.app_note
                     {
                         out.push(Row::Note(format!("{why} Drag the app to the Trash in Finder instead."), true));
                     }
                 }
                 if review.found.iter().any(|f| f.locked && f.selected) {
                     out.push(Row::Note(
-                        "Items with a lock belong to another user or the administrator. macOS asks for your Mac password (or Touch ID) once, after you confirm."
-                            .to_owned(),
+                        "A lock means macOS asks for your password once, after you confirm.".to_owned(),
                         false,
                     ));
+                }
+                if let Some(why) = &review.last_time {
+                    out.push(Row::Note(format!("Last time: {why}"), true));
                 }
                 if review.found.len() == 1 && review.app_note.is_none() {
                     out.push(Row::Note("No leftover files were found.".to_owned(), false));
                 }
-                if let Some(text) = review.skipped.text("macOS") {
-                    out.push(Row::Note(text, false));
-                    let why = format!(
-                        "Full Disk Access lets {} read these folders. It is only needed for them.",
-                        native::program_name()
-                    );
+                out.extend(review.skipped.protected_text("macOS").map(|t| Row::Note(t, false)));
+                out.extend(review.skipped.text("macOS").map(|t| Row::Note(t, false)));
+                let private = review.found.iter().filter(|f| f.private).count();
+                if private > 0 || !review.skipped.dirs.is_empty() {
+                    let why =
+                        format!("Private items need Full Disk Access for {}, not a password.", native::program_name());
                     self.access_rows(state, &why, Act::ScanSkipped, out);
                 }
             }
@@ -2185,12 +2283,11 @@ impl Inner {
                     return;
                 }
                 if !any {
-                    out.push(Row::Note("Nothing to clean right now.".to_owned(), false));
+                    out.push(Row::Empty("All clean", "Nothing to clean right now."));
                 }
-                if let Some(text) = scan.skipped.text("macOS") {
-                    out.push(Row::Note(text, false));
-                    let why = "Full Disk Access lets the Cleaner read them.".to_owned();
-                    self.access_rows(state, &why, Act::ScanSkipped, out);
+                // Offered only where there is a folder that it would open.
+                if let Some(text) = scan.skipped.text("macOS").filter(|_| !scan.skipped.dirs.is_empty()) {
+                    self.access_rows(state, &text, Act::ScanSkipped, out);
                 }
                 if scan.cancelled {
                     out.push(Row::Note("The scan was stopped early.".to_owned(), false));
@@ -2216,14 +2313,9 @@ impl Inner {
                 out.push(Row::Actions(vec![Act::OpenAccess]));
             }
             Stage::Asked => {
-                let helper = if blankr_ui::product().has_editor {
-                    format!(" It is the menu bar helper inside the {} app.", blankr_ui::product().name)
-                } else {
-                    String::new()
-                };
                 out.push(Row::Note(
                     format!(
-                        "1. In System Settings, choose Privacy & Security, then Full Disk Access.\n2. Switch on \u{201c}{program}\u{201d}.{helper} If it is not in the list, press + and add it, or use Show in Finder and drag it in.\n3. Come back here and press I've turned it on."
+                        "1. In System Settings, choose Privacy & Security, then Full Disk Access.\n2. Switch on \u{201c}{program}\u{201d}. If it is not in the list, press + and add it, or use Show in Finder and drag it in.\n3. Come back here and press I've turned it on."
                     ),
                     false,
                 ));
@@ -2231,7 +2323,7 @@ impl Inner {
                 out.push(Row::Actions(vec![Act::Enabled]));
             }
             Stage::Granted => {
-                out.push(Row::Note(format!("Full Disk Access is on for {program}."), false));
+                out.push(Row::Note(format!("Full Disk Access for {program} is on."), false));
                 out.push(Row::Actions(vec![when_granted]));
             }
             Stage::NeedsRestart => {
@@ -2288,7 +2380,8 @@ impl Inner {
             Row::App(_) => 46.0,
             Row::Note(text, _) => wrapped(text, cw() - 8.0, 11.0).1 + 6.0,
             Row::Quit(text) => wrapped(text, cw() - 8.0, 12.0).1 + 38.0,
-            Row::Preview(_) => HEAD,
+            Row::Preview(_) => PREVIEW,
+            Row::Empty(..) => 112.0,
             Row::Notice { title, text, .. } => {
                 16.0 + wrapped(title, cw() - 24.0, 14.0).1 + 8.0 + wrapped(text, cw() - 24.0, 11.5).1 + 14.0
             }
@@ -2319,7 +2412,7 @@ impl Inner {
                 let result = scan.categories.iter().find(|c| c.category == category)?;
                 let look = category_look(category);
                 let subtitle = plural_items(result.items.len());
-                let lock_total = result.items.iter().filter(|i| i.locked && result.removable(i)).count();
+                let lock_total = result.items.iter().filter(|i| i.locked).count();
                 let lock_ticked = if category.action() == Action::Trash { result.selected_locked().0 } else { 0 };
                 let showing_all = state.more.contains(&id);
                 let cap = if showing_all { SHOWN_ITEMS } else { FIRST_ITEMS };
@@ -2336,14 +2429,8 @@ impl Inner {
                         detail: None,
                         size: format_size(item.size),
                         selected: item.selected,
-                        lock: if !item.locked {
-                            Lock::None
-                        } else if result.removable(item) {
-                            Lock::Password
-                        } else {
-                            Lock::CannotEmpty
-                        },
-                        tickable: result.removable(item) && !busy,
+                        lock: if item.locked { Lock::Password } else { Lock::None },
+                        tickable: !busy,
                         is_dir: item.path.is_dir(),
                         path: item.path.clone(),
                     })
@@ -2363,7 +2450,7 @@ impl Inner {
                     expanded,
                     items,
                     hidden,
-                    ticks_enabled: !busy && result.items.iter().any(|i| result.removable(i)),
+                    ticks_enabled: !busy && !result.items.is_empty(),
                     compact: true,
                     index,
                     lock_total,
@@ -2385,9 +2472,10 @@ impl Inner {
                 let total: u64 = review.found.iter().map(|f| f.size).sum();
                 let mine: u64 = found.iter().map(|(_, f)| f.size).sum();
                 let ticked = found.iter().filter(|(_, f)| f.selected).count();
+                let tickable = found.iter().filter(|(_, f)| !f.private).count();
                 let tick = if ticked == 0 {
                     NSControlStateValueOff
-                } else if ticked == found.len() {
+                } else if ticked == tickable {
                     NSControlStateValueOn
                 } else {
                     NSControlStateValueMixed
@@ -2413,10 +2501,16 @@ impl Inner {
                             tag: *index as isize,
                             name: f.name.clone(),
                             detail: Some(format!("{}  \u{b7}  {parent}", f.what)),
-                            size: format_size(f.size),
+                            size: if f.private { "private".to_owned() } else { format_size(f.size) },
                             selected: f.selected,
-                            lock: if f.locked { Lock::Password } else { Lock::None },
-                            tickable: true,
+                            lock: if f.private {
+                                Lock::Private
+                            } else if f.locked {
+                                Lock::Password
+                            } else {
+                                Lock::None
+                            },
+                            tickable: !f.private,
                             is_dir: false,
                             path: f.path.clone(),
                         }
@@ -2650,12 +2744,9 @@ impl Inner {
                 cell.addSubview(&card);
                 let look = category_look(*category);
                 self.chip(&card, look.symbol, &look.tint, 10.0, (height - CHIP) / 2.0);
-                let name = label(category.title(), &font(12.5, semibold), &NSColor::labelColor());
-                name.setFrame(rect(NAME_X, 5.0, cw() - NAME_X - 40.0, 16.0));
+                let name = label(category.title(), &font(12.5, medium), &NSColor::labelColor());
+                name.setFrame(rect(NAME_X, (height - 16.0) / 2.0, cw() - NAME_X - 40.0, 16.0));
                 card.addSubview(&name);
-                let blurb = label(category.blurb(), &font(10.5, regular), &NSColor::tertiaryLabelColor());
-                blurb.setFrame(rect(NAME_X, 22.0, cw() - NAME_X - 40.0, 13.0));
-                card.addSubview(&blurb);
                 card.setToolTip(Some(&ns(category.blurb())));
                 // While scanning: a check for what is read, a spinner for what is being read.
                 if let ClutterState::Scanning(current) = &state.clutter.state {
@@ -2696,6 +2787,21 @@ impl Inner {
                 let body = wrapped(text, cw() - 24.0, 11.5);
                 body.0.setFrame(rect(12.0, 12.0 + head.1 + 8.0, cw() - 24.0, body.1));
                 card.addSubview(&body.0);
+            }
+            Row::Empty(title, line) => {
+                let mark = NSImageView::new(mtm());
+                mark.setImage(cards::tinted("checkmark.circle.fill", 34.0, &NSColor::systemGreenColor()).as_deref());
+                mark.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                mark.setFrame(rect((cw() - 40.0) / 2.0, 16.0, 40.0, 40.0));
+                cell.addSubview(&mark);
+                let head = label(title, &font(14.0, semibold), &NSColor::labelColor());
+                head.setAlignment(NSTextAlignment::Center);
+                head.setFrame(rect(0.0, 64.0, cw(), 18.0));
+                cell.addSubview(&head);
+                let sub = label(line, &font(11.0, regular), &NSColor::secondaryLabelColor());
+                sub.setAlignment(NSTextAlignment::Center);
+                sub.setFrame(rect(0.0, 84.0, cw(), 15.0));
+                cell.addSubview(&sub);
             }
             Row::Title(text) => {
                 let (field, h) = wrapped(text, cw() - 8.0, 13.0);
@@ -2896,15 +3002,21 @@ impl Inner {
             line.addSubview(&size);
             if item.lock != Lock::None {
                 let lock = NSImageView::new(mtm());
-                lock.setImage(cards::tinted("lock.fill", 10.0, &NSColor::systemOrangeColor()).as_deref());
+                // Orange where the password opens it; grey where it would not.
+                let colour = if item.lock == Lock::Password {
+                    NSColor::systemOrangeColor()
+                } else {
+                    NSColor::tertiaryLabelColor()
+                };
+                lock.setImage(cards::tinted("lock.fill", 10.0, &colour).as_deref());
                 lock.setFrame(rect(cw() - 20.0 - 24.0 - 60.0 - 16.0, (h - 12.0) / 2.0, 12.0, 12.0));
                 let tip = if item.lock == Lock::Password {
                     "Belongs to another user or the administrator. macOS will ask for your password or Touch ID."
                 } else {
-                    "Belongs to another user. It can't be emptied from here; Finder can ask for your password."
+                    "macOS keeps this private. It needs Full Disk Access; a password does not help."
                 };
                 lock.setToolTip(Some(&ns(tip)));
-                lock.setAccessibilityLabel(Some(&ns("Needs your password")));
+                lock.setAccessibilityLabel(Some(&ns(tip)));
                 line.addSubview(&lock);
             }
             self.reveal_button(&line, item.tag, cw() - 20.0 - 22.0, (h - 20.0) / 2.0);
@@ -3009,7 +3121,7 @@ impl Inner {
                 let (tint, tip) = if item.lock == Lock::Password {
                     (NSColor::systemOrangeColor(), "Needs your Mac password")
                 } else {
-                    (NSColor::tertiaryLabelColor(), "Belongs to another user. Finder can empty it.")
+                    (NSColor::tertiaryLabelColor(), "Private to macOS. Needs Full Disk Access.")
                 };
                 let lock = NSImageView::new(mtm());
                 lock.setImage(cards::tinted("lock.fill", 10.0, &tint).as_deref());
@@ -3303,8 +3415,8 @@ enum Lock {
     None,
     /// Moving it to the Trash asks for the Mac's password.
     Password,
-    /// It is in the Trash and belongs to somebody else: not emptied from here.
-    CannotEmpty,
+    /// macOS keeps it private: it cannot be ticked without Full Disk Access.
+    Private,
 }
 
 struct ItemSpec {
@@ -3490,6 +3602,11 @@ fn gap_of(state: &State, row: &Row) -> f64 {
 }
 
 /// Whether a second go could help with something that is still there.
+/// Whether the review holds items that only Full Disk Access would open.
+fn has_private(review: &Review) -> bool {
+    review.found.iter().any(|f| f.private)
+}
+
 fn can_retry(report: &Report) -> bool {
     report.still.iter().any(|f| matches!(f.reason, Reason::InUse | Reason::ReadOnly | Reason::Other(_)))
 }
@@ -3609,7 +3726,7 @@ fn run_step(dir: String, steps: Vec<String>, at: usize) {
                 }
                 "tickall" => {
                     if let Some(review) = i.state.borrow_mut().review.as_mut() {
-                        review.found.iter_mut().for_each(|f| f.selected = true);
+                        review.found.iter_mut().filter(|f| !f.private).for_each(|f| f.selected = true);
                     }
                     i.render();
                 }
@@ -3648,24 +3765,4 @@ fn run_step(dir: String, steps: Vec<String>, at: usize) {
         }
         run_step(dir, steps, at + 1);
     });
-}
-
-/// Test builds only: with `BLANKR_TEST_LOCKED=1`, items whose name contains "locked" stand in
-/// for ones that belong to another user (marked up front; moving them fails with "permission
-/// denied", see `native::test_failure`).
-#[cfg(feature = "test-hooks")]
-fn test_locked(name: &str) -> bool {
-    std::env::var_os("BLANKR_TEST_LOCKED").is_some() && name.to_lowercase().contains("locked")
-}
-
-#[cfg(feature = "test-hooks")]
-fn mark_test_locks(scan: &mut Scan) {
-    for result in &mut scan.categories {
-        for item in result.items.iter_mut().filter(|i| test_locked(&i.name)) {
-            item.locked = true;
-            if result.category.action() == Action::Delete {
-                item.selected = false;
-            }
-        }
-    }
 }

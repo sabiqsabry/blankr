@@ -2,10 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- The app's own name and identifier: macOS lists one program, "blankr.", for every
+	     permission, whether the editor or this panel asked. The folder name and
+	     InfoPlist.strings follow the app's, so that it reads the same in either case. -->
 	<key>CFBundleDisplayName</key>
-	<string>blankr. panel</string>
+	<string>blankr</string>
+	<key>LSHasLocalizedDisplayName</key>
+	<true/>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
 	<key>CFBundleName</key>
-	<string>blankr. panel</string>
+	<string>blankr.</string>
 	<key>CFBundleExecutable</key>
 	<string>blankr-panel</string>
 	<key>CFBundleIdentifier</key>

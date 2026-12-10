@@ -9,6 +9,11 @@ publish.workspace = true
 name = "blankr-panel"
 path = "src/main.rs"
 
+# macOS only: the login item of the panel inside blankr.app.
+[[bin]]
+name = "blankr-login"
+path = "src/login.rs"
+
 [features]
 # Lets automated tests use a private clipboard and open the panel without taking focus.
 # Never enabled in releases.

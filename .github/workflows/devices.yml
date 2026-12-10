@@ -34,7 +34,7 @@ jobs:
         timeout-minutes: 15
         run: >
           scripts/test-macos-permissions.sh
-          "dist/blankr.app/Contents/Library/LoginItems/blankr. panel.app" com.blankr.test permission-results
+          "dist/blankr.app/Contents/Helpers/blankr.app" com.blankr.test permission-results
       - uses: actions/upload-artifact@v4
         if: always()
         with:

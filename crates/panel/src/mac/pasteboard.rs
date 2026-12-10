@@ -13,7 +13,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, msg_send, sel};
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, NSImage, NSPasteboard,
-    NSPasteboardItem, NSPasteboardWriting, NSWorkspace,
+    NSPasteboardItem, NSPasteboardWriting, NSTIFFCompression, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSObjectProtocol, NSSize};
 
@@ -185,8 +185,9 @@ impl Monitor {
         Some((png, size, thumbnail(&rep)))
     }
 
-    /// Puts a history entry back. `plain` keeps only the text.
-    pub fn write(&self, contents: &[(String, Vec<u8>)], plain: bool) {
+    /// Puts a history entry back. `plain` keeps only the text. False if the clipboard
+    /// would not take it.
+    pub fn write(&self, contents: &[(String, Vec<u8>)], plain: bool) -> bool {
         let is_files = contents.first().is_some_and(|(kind, _)| kind == FILE);
         let mut items: Vec<Retained<NSPasteboardItem>> = Vec::new();
         let add = |item: &NSPasteboardItem, kind: &str, data: &[u8]| {
@@ -218,7 +219,17 @@ impl Monitor {
             }
         } else {
             let item = NSPasteboardItem::new();
-            for (kind, data) in contents {
+            // The richest form first: some apps take the first they understand.
+            for (kind, data) in contents.iter().filter(|(kind, _)| kind != TEXT) {
+                add(&item, kind, data);
+                // Some apps (office suites among them) only look for a TIFF picture.
+                if kind == PNG
+                    && let Some(tiff) = tiff_of(data)
+                {
+                    add(&item, TIFF, &tiff);
+                }
+            }
+            for (kind, data) in contents.iter().filter(|(kind, _)| kind == TEXT) {
                 add(&item, kind, data);
             }
             items.push(item);
@@ -229,11 +240,19 @@ impl Monitor {
         let writers: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
             items.into_iter().map(ProtocolObject::from_retained).collect();
         self.board.clearContents();
-        if !self.board.writeObjects(&NSArray::from_retained_slice(&writers)) {
+        let written = self.board.writeObjects(&NSArray::from_retained_slice(&writers));
+        if !written {
             eprintln!("the clipboard did not accept the copy");
         }
         self.skip_current();
+        written
     }
+}
+
+/// The same picture as a compressed TIFF.
+fn tiff_of(png: &[u8]) -> Option<Vec<u8>> {
+    let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(png))?;
+    rep.TIFFRepresentationUsingCompression_factor(NSTIFFCompression::LZW, 0.0).map(|d| d.to_vec())
 }
 
 fn png_of(rep: &NSBitmapImageRep) -> Option<Vec<u8>> {

@@ -102,6 +102,7 @@ impl Reason {
             "appmgmt" => Reason::AppManagement,
             "readonly" => Reason::ReadOnly,
             "other" => Reason::Other("It could not be removed.".to_owned()),
+            "kept" => Reason::Kept("It could not be removed the last time it was tried.".to_owned()),
             _ => return None,
         })
     }
@@ -134,9 +135,11 @@ impl Reason {
                     .to_owned()
             }
             (Reason::SystemProtected, Os::Mac) => {
-                "Protected by macOS, or locked. It can't be removed from here.".to_owned()
+                "macOS protects it. It can't be removed from here.".to_owned()
             }
-            (Reason::SystemProtected, Os::Windows) => "Windows protects it. It can't be removed from here.".to_owned(),
+            (Reason::SystemProtected, Os::Windows) => {
+                "Windows protects it, or a program is using it. It can't be removed from here.".to_owned()
+            }
             (Reason::InUse, _) => "It is in use. Quit the app that uses it, then try again.".to_owned(),
             (Reason::Locked, _) => {
                 "It is locked (a flag its owner set). You can unlock it and remove it, one item at a time.".to_owned()
@@ -199,6 +202,12 @@ pub struct Facts {
     pub macl: bool,
     /// An access control list stands on the item or its folder.
     pub acl: bool,
+    /// macOS itself refuses a look or a change here (`EPERM` from asking, with no flag).
+    pub private: bool,
+    /// Ownership or file permissions are in the way (`EACCES` from asking).
+    pub blocked: bool,
+    /// This program has Full Disk Access.
+    pub full_access: bool,
 }
 
 /// Flags only the system sets (and `UF_NOUNLINK`, which `chflags` has no name for), and that
@@ -277,34 +286,31 @@ pub fn classify(os: Os, path: &Path, home: &Path, facts: &Facts) -> Reason {
             }
             let errno = match facts.errno {
                 Some(e) => Some(e),
-                // Cocoa reports "no permission" without a number: read it from the words,
-                // and from where the item is.
-                None if looks_like_permission(&message) => {
-                    Some(if is_privacy_protected(path, home) { EPERM } else { EACCES })
-                }
+                // Cocoa reports "no permission" without a number.
+                None if looks_like_permission(&message) => Some(EPERM),
                 None => None,
             };
+            let admin = facts.other_owner || facts.blocked;
             match errno {
                 Some(ENOENT) => Reason::Gone,
                 Some(EBUSY | ETXTBSY) => Reason::InUse,
                 Some(EROFS) => Reason::ReadOnly,
-                Some(EPERM) if is_privacy_protected(path, home) || is_app_bundle(path, home) || facts.macl => {
-                    if facts.other_owner {
-                        Reason::NeedsAdmin
-                    } else if is_app_bundle(path, home) && !is_privacy_protected(path, home) {
-                        Reason::AppManagement
-                    } else {
-                        Reason::Privacy
-                    }
-                }
                 Some(EPERM | EACCES) => {
-                    if facts.other_owner || errno == Some(EACCES) {
+                    // What macOS itself refuses, no password changes. With Full Disk Access
+                    // already on, nothing does.
+                    let refused = if facts.full_access { Reason::SystemProtected } else { Reason::Privacy };
+                    let bundle = is_app_bundle(path, home);
+                    if admin && !facts.private {
                         Reason::NeedsAdmin
+                    } else if bundle && errno == Some(EPERM) {
+                        Reason::AppManagement
+                    } else if facts.private || errno == Some(EPERM) || is_privacy_protected(path, home) || facts.macl {
+                        refused
                     } else {
                         Reason::Other(message)
                     }
                 }
-                _ if facts.other_owner => Reason::NeedsAdmin,
+                _ if admin => Reason::NeedsAdmin,
                 _ => Reason::Other(message),
             }
         }
@@ -505,7 +511,12 @@ mod tests {
         // `com.apple.macl` marks data macOS keeps from other apps; EPERM even for the owner.
         let marked = Facts { macl: true, ..errno(EPERM) };
         assert_eq!(mac("/Users/t/Library/Application Support/discord", marked), Reason::Privacy);
-        assert_eq!(mac("/Users/t/Library/Application Support/discord", errno(EPERM)), Reason::Other("boom".into()));
+        // macOS refusing the user's own item is never an administrator matter.
+        let private = Facts { private: true, ..errno(EACCES) };
+        assert_eq!(mac("/Users/t/Library/Caches/CloudKit", private.clone()), Reason::Privacy);
+        let granted = Facts { full_access: true, ..private };
+        assert_eq!(mac("/Users/t/Library/Caches/CloudKit", granted), Reason::SystemProtected);
+        assert_eq!(mac("/Users/t/Library/Caches/x", errno(EPERM)), Reason::Privacy);
     }
 
     #[test]
@@ -525,8 +536,10 @@ mod tests {
     }
 
     #[test]
-    fn other_owner_or_eacces_needs_the_password() {
-        assert_eq!(mac("/Users/t/Library/Caches/com.foo.Bar", errno(EACCES)), Reason::NeedsAdmin);
+    fn only_ownership_or_permissions_need_the_password() {
+        let blocked = Facts { blocked: true, ..errno(EACCES) };
+        assert_eq!(mac("/Users/t/Library/Caches/com.foo.Bar", blocked), Reason::NeedsAdmin);
+        assert!(matches!(mac("/Users/t/Library/Caches/com.foo.Bar", errno(EACCES)), Reason::Other(_)));
         let owned = Facts { other_owner: true, ..errno(EPERM) };
         assert_eq!(mac("/Users/t/Library/Containers/x", owned.clone()), Reason::NeedsAdmin);
         assert_eq!(mac("/Library/Application Support/Foo", owned), Reason::NeedsAdmin);
@@ -542,7 +555,7 @@ mod tests {
         }
         assert_eq!(mac("/System/Library/Foo", errno(EPERM)), Reason::SystemProtected);
         assert_eq!(mac("/usr/bin/thing", errno(EACCES)), Reason::SystemProtected);
-        assert_eq!(mac("/usr/local/foo", errno(EACCES)), Reason::NeedsAdmin);
+        assert_eq!(mac("/usr/local/foo", Facts { blocked: true, ..errno(EACCES) }), Reason::NeedsAdmin);
         assert!(Reason::SystemProtected.fix(Os::Mac).is_none() && !Reason::SystemProtected.retryable());
     }
 
@@ -559,16 +572,15 @@ mod tests {
         let words = |m: &str| Facts { message: m.into(), ..Facts::default() };
         let m = "You don\u{2019}t have permission to access it.";
         assert_eq!(mac("/Users/t/Library/Containers/com.foo", words(m)), Reason::Privacy);
-        assert_eq!(mac("/Users/t/Library/Caches/com.foo", words(m)), Reason::NeedsAdmin);
-        assert_eq!(mac("/Users/t/Library/Caches/com.foo", words("Operation not permitted")), Reason::NeedsAdmin);
+        assert_eq!(mac("/Users/t/Library/Caches/com.foo", words(m)), Reason::Privacy);
+        let theirs = Facts { other_owner: true, ..words("Operation not permitted") };
+        assert_eq!(mac("/Users/t/Library/Caches/com.foo", theirs), Reason::NeedsAdmin);
     }
 
     #[test]
     fn anything_else_keeps_the_message() {
         let facts = Facts { message: " Disk exploded ".into(), ..errno(5) };
         assert_eq!(mac("/Users/t/Library/Caches/x", facts), Reason::Other("Disk exploded".into()));
-        // EPERM that is neither private nor somebody else's stays an honest "other".
-        assert_eq!(mac("/Users/t/Library/Caches/x", errno(EPERM)), Reason::Other("boom".into()));
     }
 
     #[test]
@@ -608,7 +620,7 @@ mod tests {
                 assert_eq!(back.key(), reason.key());
             }
         }
-        assert!(Reason::from_key("gone").is_none() && Reason::from_key("kept").is_none());
+        assert!(Reason::from_key("gone").is_none() && Reason::from_key("kept").is_some());
         assert!(Reason::Privacy.text(Os::Mac).contains("Full Disk Access"));
         assert!(Reason::NeedsAdmin.text(Os::Mac).contains("password"));
         assert!(Reason::SystemProtected.text(Os::Mac).contains("can't be removed"));

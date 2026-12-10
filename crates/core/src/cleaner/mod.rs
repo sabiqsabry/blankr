@@ -10,6 +10,7 @@ mod access;
 mod clutter;
 mod elevate;
 mod flow;
+mod gate;
 mod pending;
 mod places;
 mod remove;
@@ -35,6 +36,7 @@ pub use elevate::{
     reports_from_refused, trash_name,
 };
 pub use flow::{Phase, authenticate, clean, unlock_and_clean};
+pub use gate::{Disk, Gate, RealDisk, is_app_data};
 pub use pending::{FILE_NAME as PENDING_FILE, Pending, waiting_text};
 pub use places::{AppIdentity, Class, Location, bundle_id_of_entry, mac_places, mac_system_places, windows_places};
 pub use remove::{Done, Failure, Outcome, RemoveError, Remover, Request, run};

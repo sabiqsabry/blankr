@@ -221,7 +221,14 @@ impl CleanerView {
                 review: None,
                 clutter: ClutterState::Idle,
                 scan: Scan::default(),
-                pending: Pending::default(),
+                // What can never work is remembered from before; nothing else carries over.
+                pending: native::policy()
+                    .map(|p| {
+                        let mut pending = Pending::load(&native::pending_file(), &p);
+                        pending.clear();
+                        pending
+                    })
+                    .unwrap_or_default(),
                 expanded: HashSet::new(),
                 more: HashSet::new(),
                 waiting: false,
@@ -377,6 +384,9 @@ fn handle(state: &Rc<RefCell<State>>, event: Event) {
         }
         Event::Removed(outcome, attempted, administrator) => {
             s.pending.apply(&attempted, &outcome);
+            if let Err(e) = s.pending.save(&native::pending_file()) {
+                eprintln!("saving what could not be removed failed: {e}");
+            }
             let others: Vec<Failure> =
                 s.pending.failures().into_iter().filter(|f| !attempted.iter().any(|r| r.path == f.path)).collect();
             let summary = summarize(&outcome, attempted.len(), BIN, Os::Windows, "", &others);
@@ -684,7 +694,7 @@ fn confirm_removal(apps: bool) {
 fn retry_failed() {
     act(|| {
         let Some(state) = shared() else { return };
-        let requests = retry_requests(&state.borrow());
+        let requests = state.borrow().pending.retry_requests();
         if requests.is_empty() {
             return;
         }
@@ -701,12 +711,6 @@ fn retry_failed() {
         }
         start_removal(requests);
     });
-}
-
-/// What "Try again" tries: everything waiting except what needs administrator rights, which
-/// has its own button (and would only fail the same way).
-fn retry_requests(state: &State) -> Vec<Request> {
-    state.pending.items().iter().filter(|w| w.reason != Reason::NeedsAdmin).map(|w| w.request()).collect()
 }
 
 fn toggle_expanded(category: Category) {
@@ -895,6 +899,25 @@ fn busy_bar(c: &mut Column, x: f64, width: f64) {
     c.place(bar.hwnd, x, c.y, width, 4.0);
 }
 
+/// A still bar: how much of the whole `share` is.
+fn share_bar(c: &mut Column, share: f64, x: f64, width: f64) {
+    let bar = Surface::new(
+        c.view.hwnd,
+        move |canvas| {
+            backdrop(canvas, card_wash());
+            let radius = f64::from(canvas.height) / 2.0;
+            canvas.round(canvas.bounds(), radius, Rgba { a: 0.10, ..themed(TEXT) });
+            if share > 0.0 {
+                let length = (f64::from(canvas.width) * share.min(1.0)).round() as i32;
+                let filled = RECT { left: 0, top: 0, right: length.max(canvas.height), bottom: canvas.height };
+                canvas.round(filled, radius, themed(ACCENT));
+            }
+        },
+        |_, _, _, _| None,
+    );
+    c.place(bar.hwnd, x, c.y, width, 4.0);
+}
+
 /// The panel's headline card: a big title (a size, or a sentence), a line under it, an
 /// optional moving bar, and the buttons.
 fn hero(c: &mut Column, title: &str, size: f64, detail: &str, busy: bool, acts: Vec<Act>) {
@@ -968,6 +991,8 @@ struct Top<'a> {
     /// One short line under it.
     caption: &'a str,
     busy: bool,
+    /// How much of what was found is ticked, 0 to 1, drawn as a still bar.
+    share: Option<f64>,
     /// From left to right; the one that is `primary` is last.
     acts: Vec<Act>,
     /// The administrator button, with the number of items it will remove.
@@ -978,7 +1003,7 @@ struct Top<'a> {
 /// the right on the same rows (Scan or Clean, the lock for what needs administrator
 /// permission, and Scan again or Stop), and a bar only while something is going on.
 fn clutter_top(c: &mut Column, top_card: Top) {
-    let Top { title, caption, busy, acts, mut shield } = top_card;
+    let Top { title, caption, busy, share, acts, mut shield } = top_card;
     let width = c.width() - 2.0 * X0;
     let top = c.y;
     let row = top + PAD + 2.0;
@@ -1015,6 +1040,10 @@ fn clutter_top(c: &mut Column, top_card: Top) {
     if busy {
         c.y += 8.0;
         busy_bar(c, X0 + PAD, width - 2.0 * PAD);
+        c.y += 4.0;
+    } else if let Some(share) = share {
+        c.y += 8.0;
+        share_bar(c, share, X0 + PAD, width - 2.0 * PAD);
         c.y += 4.0;
     }
     c.y += PAD;
@@ -1277,6 +1306,7 @@ fn clutter_page(c: &mut Column, state: &State) {
                     title: "Clean up",
                     caption: "Temporary files, crash dumps, the Recycle Bin",
                     busy: false,
+                    share: None,
                     acts: vec![act_button("Scan", true, || act(start_scan))],
                     shield: None,
                 },
@@ -1294,6 +1324,7 @@ fn clutter_page(c: &mut Column, state: &State) {
                     title: "Scanning",
                     caption: &text,
                     busy: true,
+                    share: None,
                     acts: vec![act_button("Stop", false, stop_job)],
                     shield: None,
                 },
@@ -1321,7 +1352,7 @@ fn clutter_page(c: &mut Column, state: &State) {
             } else {
                 "Moving items to the Recycle Bin\u{2026}"
             };
-            clutter_top(c, Top { title: "Cleaning", caption, busy: true, acts: Vec::new(), shield: None });
+            clutter_top(c, Top { title: "Cleaning", caption, busy: true, share: None, acts: Vec::new(), shield: None });
         }
         ClutterState::Report(report) => {
             let Counts { moved, deleted } = report.counts;
@@ -1335,7 +1366,7 @@ fn clutter_page(c: &mut Column, state: &State) {
                 format!("{removed} removed \u{b7} {left} left")
             };
             let mut acts = Vec::new();
-            if !retry_requests(state).is_empty() {
+            if !state.pending.retry_requests().is_empty() {
                 acts.push(act_button("Try again", false, retry_failed));
             }
             acts.push(act_button("Scan again", true, || act(start_scan)));
@@ -1345,6 +1376,7 @@ fn clutter_page(c: &mut Column, state: &State) {
                     title: &format_size(moved.1 + deleted.1),
                     caption: &caption,
                     busy: false,
+                    share: None,
                     acts,
                     shield: shield_for(state, None),
                 },
@@ -1393,7 +1425,11 @@ fn results(c: &mut Column, state: &State) {
     let selected = totals.to_trash_bytes + totals.delete_bytes;
     let count = totals.to_trash_count + totals.delete_count;
     let found = state.scan.found_bytes();
-    let caption = if count == 0 {
+    let any = state.scan.categories.iter().any(|c| !c.items.is_empty());
+    let title = if any { format_size(selected) } else { "All clean".to_owned() };
+    let caption = if !any {
+        "Nothing to clean right now".to_owned()
+    } else if count == 0 {
         format!("Nothing ticked \u{b7} {} found", format_size(found))
     } else {
         format!("{} \u{b7} of {} found", items_text(count), format_size(found))
@@ -1402,19 +1438,12 @@ fn results(c: &mut Column, state: &State) {
     if count > 0 {
         acts.push(act_button("Clean", true, ask_to_clean));
     }
-    clutter_top(
-        c,
-        Top { title: &format_size(selected), caption: &caption, busy: false, acts, shield: shield_for(state, None) },
-    );
-    let mut any = false;
+    let share = (any && found > 0).then(|| selected as f64 / found as f64);
+    clutter_top(c, Top { title: &title, caption: &caption, busy: false, share, acts, shield: shield_for(state, None) });
     for (index, result) in state.scan.categories.iter().enumerate() {
         if !result.items.is_empty() {
-            any = true;
             category_card(c, state, index, result, found);
         }
-    }
-    if !any {
-        note(c, "Nothing to clean right now.", body());
     }
     if state.scan.skipped_private() {
         note(c, "Some folders were skipped because Windows keeps them private.", small());
@@ -1699,7 +1728,7 @@ fn report_view(c: &mut Column, state: &State, report: &Report, finish: Option<Ac
     if !other.is_empty() {
         let mut lines = Vec::new();
         list(&mut lines, &other, true);
-        let acts = if retry_requests(state).is_empty() || compact {
+        let acts = if state.pending.retry_requests().is_empty() || compact {
             Vec::new()
         } else {
             vec![act_button("Try again", false, retry_failed)]
