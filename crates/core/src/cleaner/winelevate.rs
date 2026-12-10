@@ -796,8 +796,9 @@ mod tests {
     fn what_even_an_administrator_may_not_remove_is_called_protected() {
         let vetted = Vetted {
             policy: Policy::windows(
-                Path::new("/x/Users/a/AppData/Roaming"),
-                Path::new("/x/Users/a/AppData/Local"),
+                // A full path needs a drive letter on Windows.
+                Path::new(if cfg!(windows) { r"C:\x\Users\a\AppData\Roaming" } else { "/x/Users/a/AppData/Roaming" }),
+                Path::new(if cfg!(windows) { r"C:\x\Users\a\AppData\Local" } else { "/x/Users/a/AppData/Local" }),
                 None,
                 &[],
             )

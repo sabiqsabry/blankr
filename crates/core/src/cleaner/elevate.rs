@@ -799,6 +799,8 @@ mod tests {
         assert!(plan(&[odd], home, (1, 1), "x", true).is_err(), "names that are not text are not sent");
     }
 
+    // Mac paths: the script this plans for runs only there.
+    #[cfg(unix)]
     #[test]
     fn names_in_the_trash_are_unique() {
         let trash = Path::new("/h/.Trash");
