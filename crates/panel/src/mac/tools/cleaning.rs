@@ -15,6 +15,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use blankr_core::permissions::Status;
 use blankr_core::tools::cleaning::{Keys, Session, countdown};
 use blankr_core::tools::{Choices, Fix, Id, Note, Tool};
 use blankr_ui::mac::{Backdrop, IconButton, Style, after, font, label, mtm, ns, rect, timer};
@@ -32,7 +33,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSPoint, NSTimer};
 
-use super::super::system;
+use super::super::permissions::Accessibility;
 use super::super::window::Panel;
 use super::keep_awake::Assertion;
 use crate::mac::pasteboard::quiet;
@@ -335,7 +336,7 @@ fn tick() {
     // Without the permission, or with the keyboard protected, the tap is no use; and one
     // whose permission was withdrawn can stall all input.
     // SAFETY: a query.
-    if over || (check && (!system::accessibility_trusted(false) || unsafe { IsSecureEventInputEnabled() } != 0)) {
+    if over || (check && (Accessibility::status() != Status::Granted || unsafe { IsSecureEventInputEnabled() } != 0)) {
         return finish();
     }
     update();
@@ -384,14 +385,12 @@ impl Tool for Cleaning {
             None
         } else {
             let permission = || Note {
-                text: format!(
-                    "Cleaning Mode needs the Accessibility permission to switch off the keyboard. Allow \
-                     {}, then try again. If it is already listed after an update, remove it and add it again.",
-                    blankr_ui::product().panel_program
-                ),
+                text: Accessibility::explain(
+                    "Cleaning Mode needs the Accessibility permission to switch off the keyboard.",
+                ) + " Then try again.",
                 fix: Some(Fix::Accessibility),
             };
-            if !system::accessibility_trusted(true) {
+            if Accessibility::request_once() != Status::Granted {
                 return Err(permission());
             }
             // SAFETY: a query.

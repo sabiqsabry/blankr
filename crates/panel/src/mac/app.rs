@@ -3,6 +3,7 @@
 use std::cell::{Cell, OnceCell, Ref, RefCell};
 
 use blankr_core::VERSION;
+use blankr_core::permissions::Status;
 #[cfg(feature = "test-hooks")]
 use blankr_core::theme::Appearance;
 use blankr_core::theme::{Look, glass};
@@ -40,6 +41,7 @@ use super::monitor::SystemView;
 use super::notes::NotesView;
 use super::other::OtherView;
 use super::pasteboard::Monitor;
+use super::permissions::Accessibility;
 use super::recorder::{self, RecorderView};
 use super::settings::SettingsView;
 use super::system;
@@ -692,7 +694,7 @@ impl App {
             Choice::Copy => false,
             Choice::Paste | Choice::PastePlain => true,
         };
-        let pasting = paste && system::accessibility_trusted(true);
+        let pasting = paste && Accessibility::request_once() == Status::Granted;
         if let Some(ui) = self.ui.get() {
             ui.history.say(if pasting { "Pasted" } else { "Copied" });
             if pasting {
@@ -1340,6 +1342,8 @@ impl App {
             ui.window.place_below(anchor);
         }
         self.guarded(|g| g.shown(dismissal::now()));
+        // Opening the panel is when somebody is back from System Settings.
+        Accessibility::recheck();
         ui.window.show();
         self.watcher.start(|at| {
             super::with(|app| app.clicked_elsewhere(at));

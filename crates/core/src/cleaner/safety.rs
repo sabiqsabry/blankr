@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use super::access::{Os, Reason, classify, facts_for, is_locked, is_sip_path, protection_flags};
+use super::access::{Os, Reason, classify, facts_for, is_os_protected, is_sip_path, is_user_locked, protection_flags};
 
 /// What is done to an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,8 @@ pub enum Refusal {
     SystemProtected,
     /// A link itself is never removed with the administrator's rights.
     IsLink,
+    /// A flag its owner set (such as `uchg`) locks it. The owner may clear it.
+    Locked,
 }
 
 impl Refusal {
@@ -86,6 +88,9 @@ impl Refusal {
                 "macOS protects it (System Integrity Protection or a lock). It can't be removed from here."
             }
             Refusal::IsLink => "It is a link, so it is left for you to remove in Finder.",
+            Refusal::Locked => {
+                "It is locked with a flag its owner set. It can be unlocked and removed, one item at a time."
+            }
         }
     }
 }
@@ -374,10 +379,27 @@ impl Policy {
         if meta.file_type().is_symlink() {
             return Err(Refusal::IsLink);
         }
-        if is_locked(protection_flags(path)) {
+        let flags = protection_flags(path);
+        if is_os_protected(flags) {
             return Err(Refusal::SystemProtected);
         }
+        if is_user_locked(flags) {
+            return Err(Refusal::Locked);
+        }
         Ok(())
+    }
+
+    /// The gate for "Unlock and remove": like [`authorize_elevated`](Self::authorize_elevated),
+    /// but the item must carry a lock its owner set, and no lock the system set. Says whether
+    /// the item is the current user's (who may clear the flag without a password).
+    pub fn authorize_unlock(&self, path: &Path) -> Result<bool, Refusal> {
+        match self.authorize_elevated(path) {
+            Err(Refusal::Locked) => {}
+            Err(other) => return Err(other),
+            Ok(()) => return Err(Refusal::WrongKind),
+        }
+        let meta = fs::symlink_metadata(path).map_err(|_| Refusal::Gone)?;
+        Ok(self.uid.is_some() && owner(&meta) == self.uid)
     }
 }
 

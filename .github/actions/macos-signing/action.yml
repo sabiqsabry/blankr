@@ -1,0 +1,48 @@
+# Puts the code signing certificate (docs/signing.md) into a temporary keychain and tells
+# scripts/build-macos.sh to use it. Without the secrets (a fork, a pull request from one,
+# Dependabot) it does nothing and the build is signed ad hoc. macOS runners only. The job
+# deletes the keychain afterwards, in a step with `if: always()`.
+name: macOS signing
+description: Import the code signing certificate into a temporary keychain
+
+inputs:
+  p12:
+    description: The certificate and key, a PKCS#12 file in base64
+  password:
+    description: Its password
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        P12: ${{ inputs.p12 }}
+        PASSWORD: ${{ inputs.password }}
+      run: |
+        if [[ -z $P12 || -z $PASSWORD ]]; then
+          echo "::warning::No signing secrets: the app is signed ad hoc, and an update from it loses its permissions."
+          exit 0
+        fi
+        name="blankr. code signing"
+        keychain="$RUNNER_TEMP/signing.keychain-db"
+        file="$RUNNER_TEMP/signing.p12"
+        trap 'rm -f "$file"' EXIT
+        printf '%s' "$P12" | base64 --decode > "$file"
+        # A password for this keychain only; it is gone with the job.
+        key="$(openssl rand -hex 24)"
+        security create-keychain -p "$key" "$keychain"
+        security set-keychain-settings -lut 21600 "$keychain"
+        security unlock-keychain -p "$key" "$keychain"
+        security import "$file" -k "$keychain" -f pkcs12 -P "$PASSWORD" -T /usr/bin/codesign
+        # Lets codesign use the key without a dialog nobody could answer.
+        security set-key-partition-list -S apple-tool:,apple: -s -k "$key" "$keychain" > /dev/null
+        # codesign looks in the search list: add the new keychain, keep the others.
+        others=()
+        while IFS= read -r line; do
+          line="${line#*\"}"
+          others+=("${line%\"*}")
+        done < <(security list-keychains -d user)
+        security list-keychains -d user -s "$keychain" ${others[@]+"${others[@]}"}
+        security find-identity -p codesigning "$keychain" | grep -F "$name" > /dev/null
+        echo "BLANKR_SIGN_IDENTITY=$name" >> "$GITHUB_ENV"
+        echo "BLANKR_SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"

@@ -1,7 +1,6 @@
 //! Things the helper asks macOS for: opening at login, pasting into other apps, and
-//! opening the editor or System Settings.
+//! opening the editor or System Settings. The Accessibility permission is in `permissions.rs`.
 
-use std::ffi::c_void;
 use std::path::PathBuf;
 
 use blankr_ui::mac::ns;
@@ -11,12 +10,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_app_kit::{NSBeep, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
-use objc2_foundation::{NSBundle, NSDictionary, NSError, NSNumber, NSString, NSURL};
-
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
-}
+use objc2_foundation::{NSBundle, NSError, NSURL};
 
 /// The V key on the ANSI layout.
 const KEY_V: u16 = 9;
@@ -94,16 +88,6 @@ pub fn open_login_settings() {
 
 // Pasting
 
-/// Whether macOS lets this program press keys in other apps. With `prompt`, macOS shows
-/// its request if not.
-pub fn accessibility_trusted(prompt: bool) -> bool {
-    let key = NSString::from_str("AXTrustedCheckOptionPrompt");
-    let value = NSNumber::new_bool(prompt);
-    let options = NSDictionary::from_slices(&[&*key], &[&*value]);
-    // SAFETY: NSDictionary is toll-free bridged with the CFDictionary expected here.
-    unsafe { AXIsProcessTrustedWithOptions(Retained::as_ptr(&options).cast()) != 0 }
-}
-
 /// Presses ⌘V in whichever app has the keyboard.
 pub fn paste() {
     for down in [true, false] {
@@ -115,7 +99,7 @@ pub fn paste() {
 
 // Opening things
 
-fn open_settings(address: &str) {
+pub(super) fn open_settings(address: &str) {
     if let Some(url) = NSURL::URLWithString(&ns(address)) {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }
@@ -134,10 +118,6 @@ pub fn open_full_disk_access() {
     if !opened {
         open_privacy_settings();
     }
-}
-
-pub fn open_accessibility_settings() {
-    open_settings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
 }
 
 /// The editor is the app this helper lives inside.

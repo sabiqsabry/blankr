@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use blankr_core::cleaner::{
-    Access, AdminElevator, AppIdentity, DiskReader, ElevationError, Elevator, PENDING_FILE, Policy, Refused,
-    RemoveError, Remover, RunningApp, current_uid, full_disk_access, plausible_mac_temp,
+    Access, AdminElevator, AppIdentity, DiskReader, ElevatedItem, ElevationError, Elevator, ItemReport, PENDING_FILE,
+    Policy, Refused, RemoveError, Remover, RunningApp, current_uid, full_disk_access, plausible_mac_temp,
 };
 use blankr_ui::mac::{app_id, bundle_id, ns};
 use blankr_ui::product;
@@ -245,6 +245,10 @@ impl Remover for Trasher {
 /// named by `BLANKR_TEST_FDA_FILE` exists, which stands for access having been granted).
 #[cfg(feature = "test-hooks")]
 fn test_failure(path: &Path) -> Option<RemoveError> {
+    // `BLANKR_TEST_APPMGMT`: apps are refused as macOS does without App Management.
+    if std::env::var_os("BLANKR_TEST_APPMGMT").is_some() && path.extension().is_some_and(|e| e == "app") {
+        return Some(RemoveError::with_errno(Some(1), "Operation not permitted"));
+    }
     if std::env::var_os("BLANKR_TEST_LOCKED").is_some()
         && path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("locked"))
     {
@@ -277,6 +281,17 @@ pub fn open_full_disk_access() {
     }
     #[cfg(not(feature = "test-hooks"))]
     super::super::system::open_full_disk_access();
+}
+
+/// Opens one of System Settings' pages. A test build that is off screen only says so.
+pub fn open_settings(address: &str) {
+    if blankr_ui::mac::offscreen() {
+        eprintln!("test: would open {address}");
+        return;
+    }
+    if let Some(url) = NSURL::URLWithString(&ns(address)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
 }
 
 /// The name System Settings lists this program by, for the steps to follow.
@@ -350,7 +365,25 @@ impl Elevator for AdminPrompt {
             "{} wants to move items that belong to another user or the administrator to the Trash.",
             product().name
         );
-        AdminElevator::new(&home(), (uid, gid), &sentence).trash_with_password(paths)
+        AdminElevator::new(&home(), (uid, gid), &sentence).with_temp(user_temp().as_deref()).trash_with_password(paths)
+    }
+
+    fn trash_items(&self, items: &[ElevatedItem]) -> Result<Vec<ItemReport>, ElevationError> {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("BLANKR_TEST_ELEVATE").is_some() {
+            let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+            return self
+                .trash_with_password(&paths)
+                .map(|refused| blankr_core::cleaner::reports_from_refused(items, &refused));
+        }
+        let uid = current_uid().ok_or_else(|| ElevationError::Failed("The user can't be found.".to_owned()))?;
+        // SAFETY: getegid takes no arguments, cannot fail and touches no memory.
+        let gid = unsafe { libc::getegid() };
+        let sentence = format!(
+            "{} wants to move items that belong to another user or the administrator to the Trash.",
+            product().name
+        );
+        AdminElevator::new(&home(), (uid, gid), &sentence).with_temp(user_temp().as_deref()).trash_items(items)
     }
 }
 

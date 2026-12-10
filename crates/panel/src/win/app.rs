@@ -802,14 +802,26 @@ impl App {
             Choice::Copy => false,
             Choice::Paste | Choice::PastePlain => true,
         };
-        let target = paste.then(system::paste_target).flatten();
+        let target = if paste { system::paste_target() } else { Ok(None) };
         if let Some(ui) = self.ui.get() {
-            ui.history.say(if target.is_some() { "Pasted" } else { "Copied" });
+            ui.history.say(match target {
+                Ok(Some(_)) => "Pasted",
+                Ok(None) => "Copied",
+                Err(blocked) => blocked.short(),
+            });
         }
-        if let Some(target) = target {
+        if let Ok(Some(target)) = target {
             // The panel stays open; the program you were in takes the keyboard back.
             system::bring_forward(target);
-            after(0.15, system::paste);
+            after(0.15, || {
+                if let Err(blocked) = system::paste() {
+                    super::with(|app| {
+                        if let Some(ui) = app.ui.get() {
+                            ui.history.say(blocked.short());
+                        }
+                    });
+                }
+            });
         }
     }
 

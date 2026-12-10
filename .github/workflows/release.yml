@@ -33,6 +33,10 @@ jobs:
   build:
     needs: notes
     uses: ./.github/workflows/ci.yml
+    # A called workflow gets no secrets unless they are passed on.
+    secrets:
+      MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+      MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
 
   publish:
     needs: build

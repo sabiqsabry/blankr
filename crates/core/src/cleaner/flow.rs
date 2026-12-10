@@ -14,8 +14,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use super::access::Reason;
-use super::elevate::{Elevator, escalate};
-use super::remove::{Failure, Outcome, Remover, Request, run};
+use super::access::clear_user_lock;
+use super::elevate::{Elevator, escalate, send};
+use super::remove::{Done, Failure, Outcome, Remover, Request, reason_for, run};
 use super::safety::{Action, Policy};
 
 /// Where the flow is, for the screen to say.
@@ -61,6 +62,63 @@ pub fn authenticate(
         on_phase(Phase::Authenticating(waiting));
     }
     escalate(policy, Outcome { failed, ..Outcome::default() }, elevator, cancel, &|_| true)
+}
+
+/// "Unlock and remove": for the items the user confirmed one by one (all `Reason::Locked`),
+/// clears the flags **the owner** set (`uchg`, `uappnd`; never a system flag) and
+/// moves the item to the Trash. The user's own items need no password; items of another owner
+/// go through the one password step with the unlock switched on for exactly those. Anything
+/// else in `failed` is returned untouched, and every item is gated again first.
+pub fn unlock_and_clean(
+    policy: &Policy,
+    failed: Vec<Failure>,
+    remover: &dyn Remover,
+    elevator: &dyn Elevator,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let (locked, rest): (Vec<Failure>, Vec<Failure>) =
+        failed.into_iter().partition(|f| f.reason == Reason::Locked && f.action == Action::Trash);
+    let mut outcome = Outcome { failed: rest, ..Outcome::default() };
+    let mut for_admin: Vec<(Failure, bool)> = Vec::new();
+    for mut failure in locked {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            outcome.cancelled = true;
+            outcome.failed.push(failure);
+            continue;
+        }
+        match policy.authorize_unlock(&failure.path) {
+            Err(super::safety::Refusal::Gone) => outcome.gone.push(failure.path),
+            Err(refusal) => {
+                failure.reason = reason_for(refusal);
+                outcome.failed.push(failure);
+            }
+            Ok(false) => for_admin.push((failure, true)),
+            Ok(true) => {
+                let result = clear_user_lock(&failure.path).map_err(super::remove::RemoveError::new).and_then(|()| {
+                    // The flags are cleared: a plain move, gated once more.
+                    policy
+                        .authorize(&failure.path, Action::Trash)
+                        .map_err(|r| super::remove::RemoveError::new(r.text()))
+                        .and_then(|()| remover.trash(&failure.path))
+                });
+                match result {
+                    Ok(()) => outcome.done.push(Done { path: failure.path, size: failure.size, action: Action::Trash }),
+                    Err(error) => match policy.diagnose(&failure.path, error.errno, &error.message) {
+                        Reason::Gone => outcome.gone.push(failure.path),
+                        reason => {
+                            failure.reason = reason;
+                            outcome.failed.push(failure);
+                        }
+                    },
+                }
+            }
+        }
+    }
+    if for_admin.is_empty() || outcome.cancelled {
+        outcome.failed.extend(for_admin.into_iter().map(|(f, _)| f));
+        return outcome;
+    }
+    send(policy, outcome, for_admin, elevator, cancel)
 }
 
 /// Whether the item failed for want of the password and may be sent for it.
@@ -277,5 +335,113 @@ mod tests {
         );
         assert!(admin.asked.borrow().is_empty() && old.exists());
         assert!(matches!(outcome.failed[0].reason, Reason::Kept(_)), "a plain fact, not a button");
+    }
+
+    // "Unlock and remove" runs the user's own `chflags` on a real file: Mac only.
+    #[cfg(target_os = "macos")]
+    mod unlock {
+        use super::*;
+        use crate::cleaner::elevate::{ElevatedItem, ItemReport, Verdict};
+        use std::process::Command;
+
+        fn chflags(flag: &str, path: &Path) {
+            assert!(Command::new("/usr/bin/chflags").arg(flag).arg(path).status().unwrap().success());
+        }
+
+        fn locked(path: &Path) -> Failure {
+            Failure { path: path.to_path_buf(), reason: Reason::Locked, size: 10, action: Action::Trash }
+        }
+
+        struct Spy(RefCell<Vec<Vec<ElevatedItem>>>);
+
+        impl Elevator for Spy {
+            fn trash_with_password(&self, _: &[PathBuf]) -> Result<Refused, ElevationError> {
+                panic!("the plain call is not used for unlocking")
+            }
+
+            fn trash_items(&self, items: &[ElevatedItem]) -> Result<Vec<ItemReport>, ElevationError> {
+                self.0.borrow_mut().push(items.to_vec());
+                for i in items {
+                    chflags("nouchg", &i.path);
+                    fs::rename(&i.path, i.path.with_extension("moved")).unwrap();
+                }
+                Ok(items
+                    .iter()
+                    .map(|i| ItemReport { path: i.path.clone(), verdict: Verdict::Moved { note: None } })
+                    .collect())
+            }
+        }
+
+        #[test]
+        fn the_users_own_locked_item_is_unlocked_and_moved_without_a_password() {
+            let w = world("flow-unlock-mine");
+            let policy = Policy::mac(&w.tree.home(), None, &["Mine"]).unwrap();
+            let item = w.tree.home_file("Library/Caches/com.foo.Locked/x", b"x").parent().unwrap().to_path_buf();
+            let plain = w.tree.home_file("Library/Caches/com.foo.Other/x", b"x").parent().unwrap().to_path_buf();
+            chflags("uchg", &item);
+            let spy = Spy(RefCell::new(Vec::new()));
+            let waiting = Failure { reason: Reason::InUse, ..locked(&plain) };
+            let outcome = unlock_and_clean(
+                &policy,
+                vec![locked(&item), waiting.clone()],
+                &Trash(w.tree.root().join("trash")),
+                &spy,
+                &AtomicBool::new(false),
+            );
+            assert!(spy.0.borrow().is_empty(), "no password for the user's own item");
+            assert_eq!(outcome.done.len(), 1);
+            assert!(!item.exists() && w.tree.root().join("trash/com.foo.Locked").exists());
+            assert_eq!(outcome.failed, vec![waiting], "what was not locked is returned as it was");
+        }
+
+        #[test]
+        fn another_owners_locked_item_goes_through_the_password_step_with_the_unlock_switched_on() {
+            let w = world("flow-unlock-theirs");
+            // This policy believes everything belongs to somebody else.
+            let item = w.tree.home_file("Library/Caches/com.foo.Locked/x", b"x").parent().unwrap().to_path_buf();
+            let other = w.tree.home_file("Library/Caches/com.foo.Plain/x", b"x").parent().unwrap().to_path_buf();
+            chflags("uchg", &item);
+            let spy = Spy(RefCell::new(Vec::new()));
+            let outcome = unlock_and_clean(
+                &w.policy,
+                vec![locked(&item), locked(&other)],
+                &Trash(w.tree.root().join("trash")),
+                &spy,
+                &AtomicBool::new(false),
+            );
+            let asked = spy.0.borrow();
+            assert_eq!(asked.len(), 1, "one prompt");
+            assert_eq!(asked[0][0], ElevatedItem::unlock(&item));
+            // The second item is not locked at all: refused by the gate, never sent.
+            assert_eq!(asked[0].len(), 1);
+            assert_eq!(outcome.done.len(), 1);
+            assert_eq!(outcome.failed.len(), 1);
+            assert!(other.exists());
+        }
+
+        #[test]
+        fn a_declined_password_leaves_the_lock_as_it_was() {
+            let w = world("flow-unlock-declined");
+            let item = w.tree.home_file("Library/Caches/com.foo.Locked/x", b"x").parent().unwrap().to_path_buf();
+            chflags("uchg", &item);
+            struct No;
+            impl Elevator for No {
+                fn trash_with_password(&self, _: &[PathBuf]) -> Result<Refused, ElevationError> {
+                    Err(ElevationError::Declined)
+                }
+            }
+            let outcome = unlock_and_clean(
+                &w.policy,
+                vec![locked(&item)],
+                &Trash(w.tree.root().join("trash")),
+                &No,
+                &AtomicBool::new(false),
+            );
+            let still_locked = crate::cleaner::access::protection_flags(&item);
+            chflags("nouchg", &item);
+            assert!(outcome.declined && item.exists());
+            assert_eq!(outcome.failed[0].reason, Reason::Locked);
+            assert_ne!(still_locked & crate::cleaner::access::UF_IMMUTABLE, 0, "nothing was cleared");
+        }
     }
 }

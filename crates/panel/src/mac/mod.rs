@@ -11,6 +11,7 @@ mod monitor;
 mod notes;
 mod other;
 mod pasteboard;
+mod permissions;
 mod recorder;
 mod settings;
 mod system;

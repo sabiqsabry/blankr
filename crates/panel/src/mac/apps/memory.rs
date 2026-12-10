@@ -1,7 +1,8 @@
 //! The Memory card at the top of the App Manager (macOS): one line when closed, the
 //! figures of `blankr_core::memory` when opened. It reads the Mac with a handful of calls
 //! (`host_statistics64` and four `sysctl`s) and only when the page asks, which it does on
-//! the App Manager's own 3-second refresh while the tab is in view. No timer of its own.
+//! the App Manager's own tick (on showing the tab, then every 3 seconds) while the tab is in
+//! view. No timer of its own.
 //! Whether it is open is remembered while the program runs.
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -219,6 +220,8 @@ impl Card {
         let view = Backdrop::new(None, &[]);
         view.outline(10.0);
         view.setFrameSize(NSSize::new(CARD, HEAD));
+        // Out of sight until the first reading gives it something to say.
+        view.setHidden(true);
         let body = Backdrop::new(None, &[]);
         body.setFrame(rect(0.0, HEAD, CARD, 0.0));
         body.setHidden(true);

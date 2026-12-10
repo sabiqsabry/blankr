@@ -36,6 +36,13 @@ pub enum Reason {
     SystemProtected,
     /// Open in a program, or the program is still running.
     InUse,
+    /// A flag its owner set (`uchg` and the like) stops it being moved. The owner may
+    /// clear it, so this is not "protected by macOS": see `unlock_and_clean` in `flow.rs`.
+    Locked,
+    /// macOS "App Management" privacy protection: only an app that was allowed it in
+    /// System Settings may change or remove another developer's app. Even the administrator
+    /// is refused.
+    AppManagement,
     /// It was no longer there. That counts as done.
     Gone,
     /// Read-only (a read-only drive, or the read-only attribute on Windows).
@@ -51,6 +58,21 @@ pub enum Reason {
 pub enum Fix {
     FullDiskAccess,
     Password,
+    /// System Settings > Privacy & Security > App Management.
+    AppManagement,
+    /// Clear the lock the owner set, for one item at a time, after a confirmation.
+    Unlock,
+}
+
+impl Fix {
+    /// The System Settings address that opens the page for this fix, where there is one.
+    pub fn settings_url(self) -> Option<&'static str> {
+        match self {
+            Fix::FullDiskAccess => Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"),
+            Fix::AppManagement => Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"),
+            Fix::Password | Fix::Unlock => None,
+        }
+    }
 }
 
 impl Reason {
@@ -61,6 +83,8 @@ impl Reason {
             Reason::NeedsAdmin => "admin",
             Reason::SystemProtected => "system",
             Reason::InUse => "inuse",
+            Reason::Locked => "locked",
+            Reason::AppManagement => "appmgmt",
             Reason::Gone => "gone",
             Reason::ReadOnly => "readonly",
             Reason::Kept(_) => "kept",
@@ -74,6 +98,8 @@ impl Reason {
             "admin" => Reason::NeedsAdmin,
             "system" => Reason::SystemProtected,
             "inuse" => Reason::InUse,
+            "locked" => Reason::Locked,
+            "appmgmt" => Reason::AppManagement,
             "readonly" => Reason::ReadOnly,
             "other" => Reason::Other("It could not be removed.".to_owned()),
             _ => return None,
@@ -90,6 +116,8 @@ impl Reason {
         match (self, os) {
             (Reason::Privacy, Os::Mac) => Some(Fix::FullDiskAccess),
             (Reason::NeedsAdmin, Os::Mac) => Some(Fix::Password),
+            (Reason::AppManagement, Os::Mac) => Some(Fix::AppManagement),
+            (Reason::Locked, Os::Mac) => Some(Fix::Unlock),
             _ => None,
         }
     }
@@ -110,6 +138,13 @@ impl Reason {
             }
             (Reason::SystemProtected, Os::Windows) => "Windows protects it. It can't be removed from here.".to_owned(),
             (Reason::InUse, _) => "It is in use. Quit the app that uses it, then try again.".to_owned(),
+            (Reason::Locked, _) => {
+                "It is locked (a flag its owner set). You can unlock it and remove it, one item at a time.".to_owned()
+            }
+            (Reason::AppManagement, _) => {
+                "macOS only lets apps you allow change other apps, even with your password. Turn on App Management for this program in System Settings, then try again."
+                    .to_owned()
+            }
             (Reason::Gone, _) => "It was already gone.".to_owned(),
             (Reason::ReadOnly, Os::Mac) => "It is on a read-only disk.".to_owned(),
             (Reason::ReadOnly, Os::Windows) => "It is marked read-only.".to_owned(),
@@ -141,6 +176,11 @@ const ERROR_LOCK_VIOLATION: i32 = 33;
 pub const UF_IMMUTABLE: u32 = 0x0000_0002;
 pub const SF_IMMUTABLE: u32 = 0x0002_0000;
 pub const SF_RESTRICTED: u32 = 0x0008_0000;
+/// Append-only and "may not be unlinked or renamed": the user's flags and the system's.
+pub const UF_APPEND: u32 = 0x0000_0004;
+pub const UF_NOUNLINK: u32 = 0x0000_0010;
+pub const SF_APPEND: u32 = 0x0004_0000;
+pub const SF_NOUNLINK: u32 = 0x0010_0000;
 
 /// What is known about a failure.
 #[derive(Debug, Clone, Default)]
@@ -155,10 +195,21 @@ pub struct Facts {
     pub read_only: bool,
     /// What the system said, for the "other" case.
     pub message: String,
+    /// The item carries `com.apple.macl`: another app's data that macOS keeps private.
+    pub macl: bool,
+    /// An access control list stands on the item or its folder.
+    pub acl: bool,
 }
 
-pub fn is_locked(flags: u32) -> bool {
-    flags & (UF_IMMUTABLE | SF_IMMUTABLE | SF_RESTRICTED) != 0
+/// Flags only the system sets (and `UF_NOUNLINK`, which `chflags` has no name for), and that
+/// not even the administrator may clear with SIP on.
+pub fn is_os_protected(flags: u32) -> bool {
+    flags & (SF_IMMUTABLE | SF_RESTRICTED | SF_APPEND | SF_NOUNLINK | UF_NOUNLINK) != 0
+}
+
+/// Flags the item's owner set, and may clear.
+pub fn is_user_locked(flags: u32) -> bool {
+    flags & (UF_IMMUTABLE | UF_APPEND) != 0
 }
 
 fn lower(path: &Path) -> String {
@@ -218,8 +269,11 @@ pub fn classify(os: Os, path: &Path, home: &Path, facts: &Facts) -> Reason {
     let message = facts.message.trim().to_owned();
     match os {
         Os::Mac => {
-            if is_locked(facts.flags) || (facts.errno.is_some() && is_sip_path(path)) {
+            if is_os_protected(facts.flags) || (facts.errno.is_some() && is_sip_path(path)) {
                 return Reason::SystemProtected;
+            }
+            if is_user_locked(facts.flags) {
+                return Reason::Locked;
             }
             let errno = match facts.errno {
                 Some(e) => Some(e),
@@ -234,9 +288,11 @@ pub fn classify(os: Os, path: &Path, home: &Path, facts: &Facts) -> Reason {
                 Some(ENOENT) => Reason::Gone,
                 Some(EBUSY | ETXTBSY) => Reason::InUse,
                 Some(EROFS) => Reason::ReadOnly,
-                Some(EPERM) if is_privacy_protected(path, home) || is_app_bundle(path, home) => {
+                Some(EPERM) if is_privacy_protected(path, home) || is_app_bundle(path, home) || facts.macl => {
                     if facts.other_owner {
                         Reason::NeedsAdmin
+                    } else if is_app_bundle(path, home) && !is_privacy_protected(path, home) {
+                        Reason::AppManagement
                     } else {
                         Reason::Privacy
                     }
@@ -282,7 +338,39 @@ pub fn facts_for(path: &Path, errno: Option<i32>, message: &str, uid: Option<u32
         }
     }
     let _ = uid;
+    facts.macl = has_macl(path);
     facts
+}
+
+/// Whether the item has the `com.apple.macl` attribute: data an app made, which macOS keeps
+/// from other apps (even the owner's) unless the user allows it. Read-only. `false` where the
+/// system has no such thing.
+#[cfg(target_os = "macos")]
+pub fn has_macl(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn getxattr(
+            path: *const std::ffi::c_char,
+            name: *const std::ffi::c_char,
+            value: *mut u8,
+            size: usize,
+            position: u32,
+            options: i32,
+        ) -> isize;
+    }
+    const XATTR_NOFOLLOW: i32 = 1;
+    let (Ok(path), Ok(name)) = (CString::new(path.as_os_str().as_bytes()), CString::new("com.apple.macl")) else {
+        return false;
+    };
+    // SAFETY: both strings are terminated and outlive the call; a null buffer of size 0 only
+    // asks how long the value is.
+    unsafe { getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0, 0, XATTR_NOFOLLOW) >= 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_macl(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -299,6 +387,24 @@ fn flags_of(_meta: &fs::Metadata) -> u32 {
 /// The macOS flags of an item, 0 where there is no such thing.
 pub fn protection_flags(path: &Path) -> u32 {
     fs::symlink_metadata(path).map(|m| flags_of(&m)).unwrap_or(0)
+}
+
+/// Clears the flags an item's owner set on it (`uchg`, `uappnd`), and only those:
+/// the system's flags are never touched. Only for an item the user owns and has confirmed.
+#[cfg(target_os = "macos")]
+pub fn clear_user_lock(path: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("/usr/bin/chflags")
+        // (`chflags` takes no `--`; the path is a full path, so it cannot look like an option.)
+        .arg("nouchg,nouappnd")
+        .arg(path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clear_user_lock(_path: &Path) -> Result<(), String> {
+    Err("Unlocking is only possible on a Mac.".to_owned())
 }
 
 /// The error number inside an `io::Error`, if it has one.
@@ -382,8 +488,40 @@ mod tests {
 
     #[test]
     fn app_bundles_need_app_management() {
-        assert_eq!(mac("/Applications/Foo.app", errno(EPERM)), Reason::Privacy);
-        assert_eq!(mac("/Users/t/Applications/Foo.app", errno(EPERM)), Reason::Privacy);
+        assert_eq!(mac("/Applications/Foo.app", errno(EPERM)), Reason::AppManagement);
+        assert_eq!(mac("/Users/t/Applications/Foo.app", errno(EPERM)), Reason::AppManagement);
+        assert_eq!(Reason::AppManagement.fix(Os::Mac), Some(Fix::AppManagement));
+        assert!(Fix::AppManagement.settings_url().unwrap().ends_with("Privacy_AppBundles"));
+        assert!(Fix::FullDiskAccess.settings_url().unwrap().ends_with("Privacy_AllFiles"));
+        assert!(Fix::Password.settings_url().is_none());
+        // Another owner's app is for the password first; the refusal that follows is
+        // reclassified after the password step.
+        let theirs = Facts { other_owner: true, ..errno(EPERM) };
+        assert_eq!(mac("/Applications/Foo.app", theirs), Reason::NeedsAdmin);
+    }
+
+    #[test]
+    fn another_apps_private_data_is_privacy_even_when_it_is_yours() {
+        // `com.apple.macl` marks data macOS keeps from other apps; EPERM even for the owner.
+        let marked = Facts { macl: true, ..errno(EPERM) };
+        assert_eq!(mac("/Users/t/Library/Application Support/discord", marked), Reason::Privacy);
+        assert_eq!(mac("/Users/t/Library/Application Support/discord", errno(EPERM)), Reason::Other("boom".into()));
+    }
+
+    #[test]
+    fn locks_the_owner_set_can_be_cleared_and_the_systems_cannot() {
+        for flags in [UF_IMMUTABLE, UF_APPEND] {
+            let facts = Facts { flags, ..errno(EPERM) };
+            assert_eq!(mac("/Users/t/Library/Caches/com.foo.Bar", facts), Reason::Locked, "{flags:#x}");
+            assert!(is_user_locked(flags) && !is_os_protected(flags));
+        }
+        for flags in [SF_IMMUTABLE, SF_RESTRICTED, SF_APPEND, SF_NOUNLINK, UF_NOUNLINK, SF_NOUNLINK | UF_IMMUTABLE] {
+            let facts = Facts { flags, ..errno(EPERM) };
+            assert_eq!(mac("/Users/t/Library/Caches/com.foo.Bar", facts), Reason::SystemProtected, "{flags:#x}");
+        }
+        assert_eq!(Reason::Locked.fix(Os::Mac), Some(Fix::Unlock));
+        assert!(Reason::Locked.retryable() && Reason::from_key("locked") == Some(Reason::Locked));
+        assert_eq!(Reason::from_key("appmgmt"), Some(Reason::AppManagement));
     }
 
     #[test]
@@ -398,7 +536,7 @@ mod tests {
 
     #[test]
     fn locked_items_are_never_something_to_fix() {
-        for flags in [UF_IMMUTABLE, SF_IMMUTABLE, SF_RESTRICTED, SF_RESTRICTED | 0x20] {
+        for flags in [SF_IMMUTABLE, SF_RESTRICTED, SF_RESTRICTED | 0x20, SF_NOUNLINK] {
             let facts = Facts { flags, ..errno(EPERM) };
             assert_eq!(mac("/Users/t/Library/Caches/com.foo.Bar", facts), Reason::SystemProtected);
         }
@@ -455,6 +593,8 @@ mod tests {
             Reason::NeedsAdmin,
             Reason::SystemProtected,
             Reason::InUse,
+            Reason::Locked,
+            Reason::AppManagement,
             Reason::Gone,
             Reason::ReadOnly,
             Reason::Kept("kept".into()),

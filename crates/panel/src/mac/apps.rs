@@ -2,8 +2,13 @@
 //! helper processes) uses, and buttons to quit them. Also the "Quit Apps on Close" switch
 //! and its "Keep running" list. THE SEAM with `app.rs`:
 //!
-//! - `AppsView::new()` builds the page once; `on_show` starts a 3-second refresh, `on_hide`
-//!   stops it and lets go of everything it read, so nothing runs while the tab is hidden.
+//! - `AppsView::new()` builds the page once; `on_show` draws the last list read at once and
+//!   starts a read right away, then every 3 seconds; `on_hide` stops the timer, so nothing
+//!   runs while the tab is hidden. The list itself is read off the main thread (`read.rs`,
+//!   one read at a time, low priority); `blankr_core::list_state` decides when an answer
+//!   counts and when the "Updating..." sign shows. The last answer is kept (a few KB) while
+//!   the program runs; the rows with their icons are let go a minute after the tab was
+//!   hidden, or when the Mac reports memory pressure (`pressure.rs`).
 //! - `start_background` (called once at start-up) resumes "Quit Apps on Close" if it was on.
 //!
 //! What is decided (grouping, ordering, wording, when to quit) lives in
@@ -12,28 +17,33 @@
 mod ax;
 mod close;
 mod memory;
+mod pressure;
 mod read;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 use blankr_core::apps::{
     Entry, Order, Watching, format_percent, format_size, is_listed, is_protected, keep, percent, release, sort,
 };
+use blankr_core::list_state::ListState;
 use blankr_ui::mac::{Backdrop, IconButton, Style, after, font, label, mtm, ns, rect, timer};
-use blankr_ui::product;
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained, DispatchSource};
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSColor, NSControlSize, NSControlStateValueOn,
     NSEvent, NSEventModifierFlags, NSFontWeightRegular, NSFontWeightSemibold, NSImageScaling, NSImageView, NSMenu,
-    NSMenuItem, NSModalResponse, NSRunningApplication, NSScrollView, NSSwitch, NSTextAlignment, NSTextField, NSView,
+    NSMenuItem, NSModalResponse, NSProgressIndicator, NSProgressIndicatorStyle, NSRunningApplication, NSScrollView,
+    NSSwitch, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSSize, NSTimer};
 
 use super::app::App;
+use super::permissions::Accessibility;
 use super::window::{HEIGHT, WIDTH};
 
 const MARGIN: f64 = 12.0;
@@ -98,11 +108,52 @@ fn with_inner(action: impl FnOnce(&Rc<Inner>)) {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+fn with_inner_value<T>(read: impl FnOnce(&Rc<Inner>) -> T) -> Option<T> {
+    CURRENT.with(|c| c.borrow().upgrade()).map(|i| read(&i))
+}
+
 /// Picks up "Quit Apps on Close" again after a restart. Runs once, when the panel starts.
 pub fn start_background(app: &App) {
     close::apply(app.settings().quit_apps_on_close, false);
     #[cfg(feature = "test-hooks")]
     close::register_test_hooks();
+    #[cfg(feature = "test-hooks")]
+    register_test_hooks();
+}
+
+/// Test builds: "testApps" with "bench:<file>" times the read; "tab:<name>" shows a tab.
+#[cfg(feature = "test-hooks")]
+fn register_test_hooks() {
+    blankr_ui::mac::observe("testApps", |value| {
+        let (command, argument) = value.split_once(':').unwrap_or((&value, ""));
+        match command {
+            "bench" => read::bench(argument, 20),
+            "pressure" => with_inner(|i| i.release_rows()),
+            "tab" => {
+                super::with(|app| app.show_named(argument));
+            }
+            "state" => {
+                let line = with_inner_value(|i| {
+                    format!(
+                        "rows {} items {} phase {:?} sign {} empty-message {} count '{}'\n",
+                        i.rows.borrow().len(),
+                        i.items.borrow().len(),
+                        i.feed.borrow().phase(),
+                        !i.updating.isHidden(),
+                        !i.none.isHidden(),
+                        i.count.stringValue()
+                    )
+                });
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(argument)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, line.unwrap_or_default().as_bytes()));
+            }
+            _ => eprintln!("unknown testApps command {value}"),
+        }
+    });
 }
 
 struct Row {
@@ -138,6 +189,25 @@ struct Inner {
     kept_height: Cell<f64>,
     /// The Memory card above the list.
     memory: memory::Card,
+    /// When a read may start, whether the last answer counts, and when the sign shows.
+    feed: RefCell<ListState>,
+    /// The clock `feed` is given.
+    started: Instant,
+    /// The apps of the read that is running, waiting for what the other thread finds.
+    pending: RefCell<Option<(u64, Vec<read::Running>)>>,
+    /// The page is in view (the tick runs and the list is drawn).
+    shown: Cell<bool>,
+    /// Something asked for a read while one was running: start another when it ends.
+    again: Cell<bool>,
+    /// "Updating..." with its spinner.
+    spinner: Retained<NSProgressIndicator>,
+    updating: Retained<NSTextField>,
+    /// "No apps are open." in place of the list.
+    none: Retained<NSTextField>,
+    sign_timer: RefCell<Option<Retained<NSTimer>>>,
+    release_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// Kept for its notices of memory pressure.
+    _pressure: RefCell<Option<DispatchRetained<DispatchSource>>>,
 }
 
 pub struct AppsView {
@@ -166,12 +236,10 @@ impl AppsView {
         // Shown only while the switch is on and macOS has not given the permission.
         let allow = IconButton::new(
             Style::tool(1.0),
-            &format!(
-                "Quit Apps on Close needs the Accessibility permission to tell a closed window from a hidden one. \
-                 In Privacy settings, turn on \u{201C}{}\u{201D}.",
-                product().panel_program
+            &Accessibility::explain(
+                "Quit Apps on Close works best with the Accessibility permission: it can then ask an app whether it still has a window, and quit it sooner.",
             ),
-            super::system::open_accessibility_settings,
+            Accessibility::open_settings,
         );
         allow.set_text("Allow\u{2026}", &font(11.0, regular), &NSColor::labelColor());
         allow.setHidden(true);
@@ -186,6 +254,14 @@ impl AppsView {
         let count = secondary(11.0);
         let sort = IconButton::new(Style::tool(1.0), "Change the order", || with_inner(|i| i.next_order()));
         sort.set_text(Order::MemoryHigh.label(), &font(11.0, regular), &NSColor::secondaryLabelColor());
+
+        let spinner = NSProgressIndicator::new(mtm());
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Small);
+        spinner.setHidden(true);
+        let updating = secondary(11.0);
+        updating.setStringValue(&ns("Updating\u{2026}"));
+        updating.setHidden(true);
 
         let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm()), rect(0.0, LIST_TOP, WIDTH, 100.0));
         scroll.setHasVerticalScroller(true);
@@ -203,13 +279,18 @@ impl AppsView {
             })
         });
         doc.addSubview(&memory.view);
+        let none = secondary(11.0);
+        none.setStringValue(&ns("No apps are open."));
+        none.setHidden(true);
+        doc.addSubview(&none);
 
-        for v in [&title, &caption, &count] {
+        for v in [&title, &caption, &count, &updating] {
             view.addSubview(v);
         }
         view.addSubview(&allow);
         view.addSubview(&switch);
         view.addSubview(&sort);
+        view.addSubview(&spinner);
         view.addSubview(&scroll);
 
         let inner = Rc::new(Inner {
@@ -233,8 +314,21 @@ impl AppsView {
             alert: RefCell::new(None),
             kept_height: Cell::new(0.0),
             memory,
+            feed: RefCell::new(ListState::default()),
+            started: Instant::now(),
+            pending: RefCell::new(None),
+            shown: Cell::new(false),
+            again: Cell::new(false),
+            spinner,
+            updating,
+            none,
+            sign_timer: RefCell::new(None),
+            release_timer: RefCell::new(None),
+            _pressure: RefCell::new(None),
         });
         CURRENT.with(|c| *c.borrow_mut() = Rc::downgrade(&inner));
+        // Lets go of the rows and their icons when the Mac runs short of memory, if nobody is looking.
+        *inner._pressure.borrow_mut() = Some(pressure::watch(|| with_inner(|i| i.release_rows())));
         let this = AppsView { view: Retained::into_super(view), inner };
         this.layout(frame);
         this
@@ -248,7 +342,9 @@ impl AppsView {
         i.allow.setFrame(rect(w - 14.0 - 64.0, 30.0, 64.0, 16.0));
         let size = i.switch.fittingSize();
         i.switch.setFrame(rect(w - 14.0 - size.width, 18.0 - size.height / 2.0, size.width, size.height));
-        i.count.setFrame(rect(14.0, 54.0, 120.0, 14.0));
+        i.count.setFrame(rect(14.0, 54.0, 64.0, 14.0));
+        i.spinner.setFrame(rect(82.0, 54.0, 14.0, 14.0));
+        i.updating.setFrame(rect(100.0, 54.0, 80.0, 14.0));
         i.sort.setFrame(rect(w - 14.0 - 170.0, 50.0, 170.0, 22.0));
         i.scroll.setFrame(rect(0.0, LIST_TOP, w, (h - LIST_TOP).max(0.0)));
     }
@@ -261,10 +357,16 @@ impl AppsView {
         i.show_close_status();
         i.show_order();
         i.total.set(read::total_memory());
-        i.refresh();
+        i.shown.set(true);
+        i.feed.borrow_mut().show();
+        if let Some(t) = i.release_timer.borrow_mut().take() {
+            t.invalidate();
+        }
         i.build_kept();
+        // What was read last is drawn now; the new read starts at once, not after 3 seconds.
+        i.tick();
         if i.refreshing.borrow().is_none() {
-            let t = timer(REFRESH, true, || with_inner(|i| i.refresh()));
+            let t = timer(REFRESH, true, || with_inner(|i| i.tick()));
             t.setTolerance(REFRESH / 4.0);
             *i.refreshing.borrow_mut() = Some(t);
         }
@@ -281,38 +383,132 @@ impl AppsView {
 }
 
 impl Inner {
+    /// The tab went out of sight: nothing runs, the last answer stays.
     fn stop(&self) {
         if let Some(t) = self.refreshing.borrow_mut().take() {
             t.invalidate();
         }
-        for (_, row) in self.rows.borrow_mut().drain() {
-            row.card.removeFromSuperview();
+        self.shown.set(false);
+        self.sync_sign();
+        let wait = {
+            let mut feed = self.feed.borrow_mut();
+            feed.hide(self.now());
+            feed.release_in(self.now()).unwrap_or(0)
+        };
+        if let Some(t) = self.release_timer.borrow_mut().take() {
+            t.invalidate();
         }
-        self.items.borrow_mut().clear();
+        *self.release_timer.borrow_mut() = Some(after(wait as f64 / 1000.0, || with_inner(|i| i.release_rows())));
         *self.alert.borrow_mut() = None;
     }
 
-    fn visible(&self) -> bool {
-        self.refreshing.borrow().is_some()
+    /// Lets go of the rows, and with them the icons, while the page is out of sight. The
+    /// list of apps stays, so the next visit draws it again at once.
+    fn release_rows(&self) {
+        if self.shown.get() {
+            return;
+        }
+        for (_, row) in self.rows.borrow_mut().drain() {
+            row.card.removeFromSuperview();
+        }
     }
 
     fn settings(&self) -> blankr_store::Settings {
         super::with(|app| app.settings()).unwrap_or_default()
     }
 
-    fn refresh(&self) {
-        if !self.visible() {
+    fn now(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Every few seconds while in view: the Memory card, then a new read.
+    fn tick(&self) {
+        if !self.shown.get() {
             return;
         }
         self.show_close_status();
-        *self.items.borrow_mut() = read::snapshot();
         self.memory.refresh();
         self.place();
+        self.read(false);
+    }
+
+    /// Starts a read, unless one is running (then, with `queue`, another follows it). The
+    /// processes are read on a background queue; only the list of apps comes from here.
+    fn read(&self, queue: bool) {
+        let Some(generation) = self.feed.borrow_mut().begin(self.now()) else {
+            self.again.set(queue);
+            return;
+        };
+        let apps = read::running();
+        let roots = read::roots(&apps);
+        *self.pending.borrow_mut() = Some((generation, apps));
+        self.sync_sign();
+        read::measure_in_background(roots, move |readings| {
+            DispatchQueue::main().exec_async(move || with_inner(|i| i.finished(generation, readings)));
+        });
+    }
+
+    /// Back on the main thread with what the processes said.
+    fn finished(&self, generation: u64, readings: Vec<read::Reading>) {
+        let Some((_, apps)) = self.pending.borrow_mut().take_if(|(g, _)| *g == generation) else { return };
+        if !self.feed.borrow_mut().finish(generation, self.now(), apps.len()) {
+            return;
+        }
+        *self.items.borrow_mut() = read::assemble(apps, readings);
+        if self.shown.get() {
+            self.place();
+        }
+        self.sync_sign();
+        if self.again.take() {
+            self.read(false);
+        }
+    }
+
+    /// Shows or hides "Updating...", and sets the one timer that may change it later.
+    fn sync_sign(&self) {
+        if let Some(t) = self.sign_timer.borrow_mut().take() {
+            t.invalidate();
+        }
+        if !self.shown.get() {
+            self.show_sign(false);
+            return;
+        }
+        let now = self.now();
+        let (on, next) = {
+            let mut feed = self.feed.borrow_mut();
+            (feed.sign(now), feed.next_check(now))
+        };
+        self.show_sign(on);
+        if let Some(ms) = next {
+            *self.sign_timer.borrow_mut() = Some(after(ms as f64 / 1000.0, || with_inner(|i| i.sync_sign())));
+        }
+    }
+
+    fn show_sign(&self, on: bool) {
+        if self.updating.isHidden() != on {
+            return;
+        }
+        self.updating.setHidden(!on);
+        self.spinner.setHidden(!on);
+        // SAFETY: no sender is needed. The spinner only turns while it can be seen.
+        unsafe {
+            if on {
+                self.spinner.startAnimation(None);
+            } else {
+                self.spinner.stopAnimation(None);
+            }
+        }
     }
 
     /// Soon after an app was asked to quit, to show it gone.
     fn soon(&self) {
-        after(0.9, || with_inner(|i| i.refresh()));
+        after(0.9, || {
+            with_inner(|i| {
+                if i.shown.get() {
+                    i.read(true)
+                }
+            })
+        });
     }
 
     fn show_order(&self) {
@@ -340,7 +536,7 @@ impl Inner {
     fn show_close_status(&self) {
         let status = close::status();
         set_text(&self.caption, &status.describe());
-        self.allow.setHidden(status != Watching::NeedsPermission);
+        self.allow.setHidden(!status.wants_permission());
     }
 
     // The list
@@ -387,10 +583,24 @@ impl Inner {
             set_text(&row.sub, &if n == 1 { "1 process".to_owned() } else { format!("{n} processes") });
             let listed = is_listed(&settings.keep_running, &item.app.id);
             row.keep.setState(isize::from(listed));
+            // "Why didn't it quit?": the last thing Quit Apps on Close decided about this app.
+            let tip = close::why(item.app.pid).map(|why| ns(&why));
+            row.card.setToolTip(tip.as_deref());
             row.card.setFrameOrigin(NSPoint::new(MARGIN, y));
             y += ROW + GAP;
         }
-        set_text(&self.count, &if items.len() == 1 { "1 app".to_owned() } else { format!("{} apps", items.len()) });
+        let empty = items.is_empty() && self.feed.borrow().says_empty();
+        self.none.setHidden(!empty);
+        if empty {
+            self.none.setFrame(rect(MARGIN + 2.0, y, CARD, 14.0));
+            y += 22.0;
+        }
+        let said = match items.len() {
+            _ if !self.feed.borrow().has_answer() => String::new(),
+            1 => "1 app".to_owned(),
+            n => format!("{n} apps"),
+        };
+        set_text(&self.count, &said);
         self.kept.setFrameOrigin(NSPoint::new(MARGIN, y + 8.0));
         let height = y + 8.0 + self.kept_height.get() + 12.0;
         self.resize_page(height);

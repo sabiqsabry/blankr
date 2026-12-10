@@ -1,8 +1,9 @@
 //! Asking other apps, through the Accessibility interface, which windows they have. This
 //! is what tells a closed window from a minimised or hidden one without guessing, and what
-//! the window server's own list cannot do. It needs the Accessibility permission, and a
-//! call can hang on an app that is stuck, so every call has a short timeout and the whole
-//! check runs off the main thread (see `close.rs`).
+//! the window server's own list cannot do. It needs the Accessibility permission (without
+//! it `close.rs` uses a stricter check that does not call this). A call can hang on an app
+//! that is stuck, so every call has a short timeout and the whole check runs off the main
+//! thread (see `close.rs`).
 
 use std::ffi::c_void;
 
@@ -102,7 +103,5 @@ pub fn read(pid: i32) -> Option<Ax> {
             size: size(window),
         });
     }
-    // An app with an item in the menu bar has this; others answer "no such attribute".
-    let status_item = attribute(app.0, "AXExtrasMenuBar").is_ok();
-    Some(Ax { windows: found, status_item })
+    Some(Ax { windows: found })
 }

@@ -6,6 +6,11 @@ on:
     branches: ["**"]
   pull_request:
   workflow_call:
+    secrets:
+      MACOS_SIGNING_P12:
+        required: false
+      MACOS_SIGNING_PASSWORD:
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -37,8 +42,19 @@ jobs:
           name: macos-test-results
           path: macos-test-results/
           if-no-files-found: ignore
+      # Only for the app people get, after the tests (docs/signing.md).
+      - name: Get ready to sign
+        uses: ./.github/actions/macos-signing
+        with:
+          p12: ${{ secrets.MACOS_SIGNING_P12 }}
+          password: ${{ secrets.MACOS_SIGNING_PASSWORD }}
       - name: Build the universal app and disk image
         run: scripts/build-macos.sh --universal --dmg
+      - name: Remove the signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/signing.p12"
       - uses: actions/upload-artifact@v4
         with:
           name: blankr-macos

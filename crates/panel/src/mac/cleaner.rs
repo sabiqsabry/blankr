@@ -23,7 +23,7 @@ use blankr_core::cleaner::{
     Access, Action, AppIdentity, Category, Class, Context, Failure, Fix, Found, Location, Os, Outcome, Pending, Phase,
     Reason, Request, Scan, Size, Skipped, Summary, Tick, authenticate, clean, confirm_apps, confirm_clutter,
     find_leftovers, format_size, mac_places, mac_system_places, measure, merge_found, review_requests, scan_mac,
-    scan_mac_only, selected_bytes, share, summarize, unique_ids, waiting_text,
+    scan_mac_only, selected_bytes, share, summarize, unique_ids, unlock_and_clean, waiting_text,
 };
 use blankr_core::tools::Id;
 use blankr_ui::mac::{Backdrop, Edge, font, label, mtm, ns, rect, symbol};
@@ -33,8 +33,9 @@ use native::{AdminPrompt, AppInfo, Trasher};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::NSAttributedStringNSStringDrawing as _;
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSBezelStyle, NSButton, NSColor, NSControlSize,
+    NSAccessibility, NSAutoresizingMaskOptions, NSBezelStyle, NSButton, NSCellImagePosition, NSColor, NSControlSize,
     NSControlStateValueMixed, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView,
     NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScroller, NSScrollerStyle, NSSearchField,
@@ -67,9 +68,24 @@ const TOP: f64 = 76.0;
 const FOOTER: f64 = 46.0;
 /// The summary card above the list in the Clutter section.
 const HERO_Y: f64 = 40.0;
-const HERO_H: f64 = 112.0;
+const HERO_H: f64 = 66.0;
+/// Space between one row and the next in the Clutter section.
+const TIGHT: f64 = 5.0;
+/// A collapsed category row, and an item row inside an open one.
+const HEAD: f64 = 40.0;
+const ROW: f64 = 26.0;
+/// Items an opened category shows before "Show all".
+const FIRST_ITEMS: usize = 6;
 /// Items listed in an opened card; the rest are ticked with it.
 const SHOWN_ITEMS: usize = 40;
+/// The icon square of a row, and where the name starts.
+const CHIP: f64 = 26.0;
+const NAME_X: f64 = 44.0;
+/// A result card's header row.
+const RESULT_HEAD: f64 = 38.0;
+/// The "Unlock and remove" button of a locked item.
+const UNLOCK_WIDTH: f64 = 126.0;
+const PASSWORD_TIP: &str = "Remove items that need your Mac password";
 const CLASSES: [Class; 4] = [Class::App, Class::Safe, Class::MayHoldData, Class::Background];
 const BIN: &str = "Trash";
 
@@ -262,8 +278,15 @@ struct State {
     pending: Pending,
     /// Which cards are open.
     expanded: HashSet<CardId>,
+    /// Which open categories list all their items, not only the first few.
+    more: HashSet<CardId>,
     /// What the running cleanup is doing, in words.
     status: String,
+    /// What the running cleanup is removing (so the page shows only that), and its size.
+    job: HashSet<PathBuf>,
+    job_bytes: u64,
+    /// The locked item that is being asked about before it is unlocked.
+    unlocking: Option<PathBuf>,
     /// The "still waiting" notice from an earlier visit has not been dealt with.
     waiting: bool,
     stage: Stage,
@@ -413,6 +436,48 @@ define_class!(
             }
         }
 
+        #[unsafe(method(blankrMore:))]
+        fn more(&self, sender: &NSButton) {
+            if let Some(i) = inner() {
+                i.more(sender.tag());
+            }
+        }
+
+        #[unsafe(method(blankrLock:))]
+        fn lock(&self, sender: &NSButton) {
+            if let Some(i) = inner() {
+                i.lock(sender.tag());
+            }
+        }
+
+        #[unsafe(method(blankrUnlock:))]
+        fn unlock(&self, sender: &NSButton) {
+            if let Some(i) = inner() {
+                i.ask_unlock(Some(sender.tag()));
+            }
+        }
+
+        #[unsafe(method(blankrUnlockCancel:))]
+        fn unlock_cancel(&self, _sender: Option<&AnyObject>) {
+            if let Some(i) = inner() {
+                i.ask_unlock(None);
+            }
+        }
+
+        #[unsafe(method(blankrUnlockGo:))]
+        fn unlock_go(&self, sender: &NSButton) {
+            if let Some(i) = inner() {
+                i.unlock_and_remove(sender.tag());
+            }
+        }
+
+        #[unsafe(method(blankrSettings:))]
+        fn settings(&self, _sender: Option<&AnyObject>) {
+            if let Some(url) = Fix::AppManagement.settings_url() {
+                native::open_settings(url);
+            }
+        }
+
         #[unsafe(method(blankrSection:))]
         fn section(&self, sender: &NSSegmentedControl) {
             if let Some(i) = inner() {
@@ -516,38 +581,49 @@ impl Hero {
         // SAFETY: AppKit's weight constants.
         let (regular, semibold) = unsafe { (NSFontWeightRegular, NSFontWeightSemibold) };
         let card = Card::new(CELL_NOMINAL, HERO_H, Tone::Plain);
-        let big = label("", &font(30.0, semibold), &NSColor::labelColor());
-        big.setFrame(rect(16.0, 8.0, CELL_NOMINAL - 150.0, 38.0));
+        let big = label("", &cards::digits(22.0, semibold), &NSColor::labelColor());
+        big.setFrame(rect(14.0, 7.0, 150.0, 28.0));
         card.addSubview(&big);
-        let caption = NSTextField::wrappingLabelWithString(&ns(""), mtm());
-        caption.setFont(Some(&font(11.5, regular)));
-        caption.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        caption.setSelectable(false);
-        caption.setMaximumNumberOfLines(3);
-        caption.setFrame(rect(16.0, 50.0, CELL_NOMINAL - 150.0, 44.0));
+        let caption = label("", &font(11.0, regular), &NSColor::secondaryLabelColor());
+        caption.setFrame(rect(14.0, 35.0, 150.0, 15.0));
         card.addSubview(&caption);
+        let info = icon_button("info.circle", 12.0, None, None, list);
+        info.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+        info.setAccessibilityLabel(Some(&ns("About the Cleaner")));
+        card.addSubview(&info);
         let bar = NSProgressIndicator::new(mtm());
         bar.setStyle(NSProgressIndicatorStyle::Bar);
         bar.setControlSize(NSControlSize::Small);
         bar.setMinValue(0.0);
         bar.setMaxValue(1.0);
         bar.setIndeterminate(false);
-        bar.setFrame(rect(16.0, HERO_H - 14.0, CELL_NOMINAL - 32.0, 6.0));
+        bar.setFrame(rect(14.0, HERO_H - 13.0, CELL_NOMINAL - 28.0, 6.0));
         bar.setHidden(true);
         card.addSubview(&bar);
         let primary = button("", sel!(blankrPrimary:), list);
         primary.setControlSize(NSControlSize::Regular);
-        primary.setFrame(rect(CELL_NOMINAL - 14.0 - 112.0, 14.0, 112.0, 30.0));
         card.addSubview(&primary);
+        let lock = icon_button("lock.shield", 14.0, Some(&NSColor::systemOrangeColor()), Some(sel!(blankrLock:)), list);
+        lock.setBordered(true);
+        lock.setBezelStyle(NSBezelStyle::Push);
+        lock.setControlSize(NSControlSize::Regular);
+        lock.setTag(-1);
+        lock.setToolTip(Some(&ns(PASSWORD_TIP)));
+        lock.setAccessibilityLabel(Some(&ns(PASSWORD_TIP)));
+        lock.setAccessibilityIdentifier(Some(&ns("cleaner-password")));
+        card.addSubview(&lock);
+        let badge = Card::tile(14.0, NSColor::systemOrangeColor());
+        let count = label("", &font(9.0, semibold), &NSColor::whiteColor());
+        count.setAlignment(NSTextAlignment::Center);
+        count.setFrame(rect(0.0, 0.5, 14.0, 12.0));
+        badge.addSubview(&count);
+        card.addSubview(&badge);
         let secondary = button("", sel!(blankrSecondary:), list);
         secondary.setBordered(false);
-        secondary.setFrame(rect(CELL_NOMINAL - 14.0 - 112.0, 50.0, 112.0, 22.0));
         card.addSubview(&secondary);
-        // The card follows the list's width: the buttons stay at the right, text and bar stretch.
-        primary.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-        secondary.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-        bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        Hero { card, big, caption, bar, primary, secondary }
+        primary.setAccessibilityIdentifier(Some(&ns("cleaner-primary")));
+        secondary.setAccessibilityIdentifier(Some(&ns("cleaner-secondary")));
+        Hero { card, big, caption, info, bar, primary, lock, badge, count, secondary }
     }
 }
 
@@ -556,9 +632,36 @@ struct Hero {
     card: Retained<Card>,
     big: Retained<NSTextField>,
     caption: Retained<NSTextField>,
+    /// What the Cleaner does, on demand (a tooltip), instead of a paragraph.
+    info: Retained<NSButton>,
     bar: Retained<NSProgressIndicator>,
     primary: Retained<NSButton>,
+    /// Removes what needs the Mac's password, with the number of such items on it.
+    lock: Retained<NSButton>,
+    badge: Retained<Card>,
+    count: Retained<NSTextField>,
     secondary: Retained<NSButton>,
+}
+
+/// A borderless button that is only a symbol.
+fn icon_button(
+    name: &str,
+    size: f64,
+    tint: Option<&NSColor>,
+    action: Option<objc2::runtime::Sel>,
+    target: &List,
+) -> Retained<NSButton> {
+    // SAFETY: AppKit's weight constant.
+    let image = match tint {
+        Some(tint) => cards::tinted(name, size, tint),
+        None => symbol(name, size, unsafe { NSFontWeightSemibold }),
+    };
+    // SAFETY: the target implements the action and lives as long as the button.
+    let button = unsafe { NSButton::buttonWithTitle_target_action(&ns(""), Some(target), action, mtm()) };
+    button.setImage(image.as_deref());
+    button.setImagePosition(NSCellImagePosition::ImageOnly);
+    button.setBordered(false);
+    button
 }
 
 fn button(title: &str, action: objc2::runtime::Sel, target: &List) -> Retained<NSButton> {
@@ -701,7 +804,11 @@ impl CleanerView {
                 entries: Vec::new(),
                 pending,
                 expanded: HashSet::new(),
+                more: HashSet::new(),
                 status: String::new(),
+                job: HashSet::new(),
+                job_bytes: 0,
+                unlocking: None,
                 waiting,
                 stage: Stage::Idle,
             }),
@@ -773,7 +880,7 @@ impl CleanerView {
     }
 
     pub fn refresh_appearance(&self) {
-        self.inner.reload();
+        self.inner.render();
     }
 }
 
@@ -855,11 +962,8 @@ impl Inner {
             }
             Event::Phase(phase) => {
                 self.state.borrow_mut().status = match phase {
-                    Phase::Removing => "Moving items to the Trash\u{2026}".to_owned(),
-                    Phase::Authenticating(n) => format!(
-                        "Waiting for your Mac password or Touch ID, for {}\u{2026}",
-                        if n == 1 { "1 item".to_owned() } else { format!("{n} items") }
-                    ),
+                    Phase::Removing => "Moving to the Trash\u{2026}".to_owned(),
+                    Phase::Authenticating(n) => format!("Waiting for your Mac password ({})\u{2026}", plural_items(n)),
                 };
                 self.render_chrome();
             }
@@ -922,6 +1026,7 @@ impl Inner {
                         state.clutter.state = ClutterState::Report(Report { summary, still, freed, trashed, deleted });
                     }
                     state.waiting = false;
+                    state.unlocking = None;
                     state.status.clear();
                 }
                 self.finish_removal();
@@ -1102,7 +1207,12 @@ impl Inner {
     fn start_removal(&self, requests: Vec<Request>, announced: Vec<PathBuf>) {
         let Some(policy) = native::policy() else { return };
         let (generation, cancel) = self.start(Slot::Task);
-        self.state.borrow_mut().status.clear();
+        {
+            let mut state = self.state.borrow_mut();
+            state.status.clear();
+            state.job = requests.iter().map(|r| r.path.clone()).collect();
+            state.job_bytes = requests.iter().map(|r| r.size).sum();
+        }
         std::thread::spawn(move || {
             // One flow: what needs no password first, then (if anything announced needs it)
             // one system prompt for the rest, and one merged outcome.
@@ -1133,6 +1243,11 @@ impl Inner {
         let attempted: Vec<Request> =
             failed.iter().map(|f| Request { path: f.path.clone(), size: f.size, action: f.action }).collect();
         self.begin_job();
+        {
+            let mut state = self.state.borrow_mut();
+            state.job = attempted.iter().map(|r| r.path.clone()).collect();
+            state.job_bytes = attempted.iter().map(|r| r.size).sum();
+        }
         let (generation, cancel) = self.start(Slot::Task);
         std::thread::spawn(move || {
             let outcome = authenticate(&policy, failed, &AdminPrompt::new(), &cancel, &mut |phase| {
@@ -1140,6 +1255,46 @@ impl Inner {
             });
             post(Slot::Task, generation, Event::Removed(outcome, attempted));
         });
+    }
+
+    /// The item at a place in the report on screen.
+    fn reported(&self, at: isize) -> Option<Failure> {
+        let state = self.state.borrow();
+        let report = self.current_report(&state)?;
+        report.still.get(usize::try_from(at).ok()?).cloned()
+    }
+
+    /// "Unlock and remove" was pressed (or the question cancelled): ask first.
+    fn ask_unlock(&self, at: Option<isize>) {
+        let path = at.and_then(|at| self.reported(at)).map(|f| f.path);
+        self.state.borrow_mut().unlocking = path;
+        self.reload();
+    }
+
+    /// The user confirmed one locked item: clear the lock its owner set and move it to the
+    /// Trash (an item of another owner asks for the password, once).
+    fn unlock_and_remove(&self, at: isize) {
+        let Some(policy) = native::policy() else { return };
+        // Only the item that was asked about.
+        let Some(failure) = self.reported(at).filter(|f| self.state.borrow().unlocking.as_ref() == Some(&f.path))
+        else {
+            return;
+        };
+        let attempted = vec![Request { path: failure.path.clone(), size: failure.size, action: failure.action }];
+        self.begin_job();
+        {
+            let mut state = self.state.borrow_mut();
+            state.unlocking = None;
+            state.status.clear();
+            state.job = HashSet::from([failure.path.clone()]);
+            state.job_bytes = failure.size;
+        }
+        let (generation, cancel) = self.start(Slot::Task);
+        std::thread::spawn(move || {
+            let outcome = unlock_and_clean(&policy, vec![failure], &Trasher::new(), &AdminPrompt::new(), &cancel);
+            post(Slot::Task, generation, Event::Removed(outcome, attempted));
+        });
+        self.render();
     }
 
     /// Tries again with only what is waiting (or only what the button was for).
@@ -1424,6 +1579,11 @@ impl Inner {
                         self.jobs[Slot::Task as usize].borrow().1.store(true, Ordering::Relaxed);
                     }
                     ClutterState::Results => rescan = true,
+                    ClutterState::Report(_) => {
+                        drop(state);
+                        self.start_retry_and_draw();
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -1616,6 +1776,7 @@ impl Inner {
         if inside > 100.0 {
             CELL_WIDTH.with(|c| c.set(inside));
             self.hero.card.setFrame(rect(SIDE, HERO_Y, inside, HERO_H));
+            self.hero_layout();
             if let Some(column) = self.table.tableColumns().firstObject() {
                 column.setWidth(inside);
             }
@@ -1632,21 +1793,41 @@ impl Inner {
         }
     }
 
-    /// The summary card: a big total, one line about it, a bar while something is going on,
-    /// and the one button that moves on.
+    /// Items that need the Mac's password and that the lock button would remove now: ticked
+    /// ones in the results, or the ones a cleanup left waiting.
+    fn password_count(&self, state: &State) -> usize {
+        match &state.clutter.state {
+            ClutterState::Results => state
+                .clutter
+                .scan
+                .categories
+                .iter()
+                .filter(|c| c.category.action() == Action::Trash)
+                .map(|c| c.selected_locked().0)
+                .sum(),
+            ClutterState::Report(_) => state.pending.requests_for(Fix::Password, Os::Mac).len(),
+            _ => 0,
+        }
+    }
+
+    /// The summary row, always in view above the list: a big total, one short line, a bar
+    /// while something is going on, and the buttons (Scan or Clean, Stop or Rescan, and the
+    /// lock when something needs the Mac's password).
     fn render_hero(&self, state: &State) {
         let hero = &self.hero;
         let clutter = &state.clutter;
         let size = |bytes: u64| format_size(bytes);
         let (big, caption): (String, String);
+        let mut tip = String::new();
+        let mut full = None::<String>;
         let (mut primary, mut secondary) = (None::<(String, bool)>, None::<&str>);
         let mut bar: Option<f64> = None;
         let mut indeterminate = false;
         match &clutter.state {
             ClutterState::Idle => {
                 big = "Clean up".to_owned();
-                caption =
-                    "Finds caches, temporary files, logs and leftovers. Nothing changes until you confirm.".to_owned();
+                caption = "Caches, temporary files, logs".to_owned();
+                tip = "Finds caches, temporary files, logs and leftovers. Nothing changes until you confirm. This frees disk space only; it does not make your Mac faster.".to_owned();
                 primary = Some(("Scan".to_owned(), true));
             }
             ClutterState::Scanning(category) => {
@@ -1665,12 +1846,13 @@ impl Inner {
                 big = size(selected);
                 let found = clutter.scan.found_bytes();
                 caption = if totals.to_trash_count + totals.delete_count == 0 {
-                    format!("Nothing is ticked. {} found.", size(found))
+                    format!("Nothing ticked \u{b7} {} found", size(found))
                 } else if totals.delete_count > 0 && totals.to_trash_count == 0 {
-                    "in the Trash, deleted for good when you empty it".to_owned()
+                    "deleted for good from the Trash".to_owned()
                 } else {
-                    format!("can be moved to the Trash \u{b7} {} found in all", size(found))
+                    format!("of {} found", size(found))
                 };
+                tip = "Ticked items are moved to the Trash. Items with a lock belong to another user or the administrator: macOS asks for your password or Touch ID. This frees disk space only.".to_owned();
                 if matches!(clutter.state, ClutterState::Confirm(..)) {
                     let permanent_only =
                         matches!(&clutter.state, ClutterState::Confirm(title, _) if title.starts_with("Empty"));
@@ -1678,25 +1860,46 @@ impl Inner {
                     secondary = Some("Cancel");
                 } else {
                     primary = Some(("Clean\u{2026}".to_owned(), totals.to_trash_count + totals.delete_count > 0));
-                    secondary = Some("Scan again");
+                    secondary = Some("Rescan");
                 }
             }
             ClutterState::Removing => {
                 let totals = clutter.scan.totals();
-                big = size(totals.to_trash_bytes + totals.delete_bytes);
+                big = size(if state.job_bytes > 0 {
+                    state.job_bytes
+                } else {
+                    totals.to_trash_bytes + totals.delete_bytes
+                });
                 caption = if state.status.is_empty() { "Cleaning\u{2026}".to_owned() } else { state.status.clone() };
                 indeterminate = true;
                 secondary = Some("Stop");
             }
             ClutterState::Report(report) => {
                 big = size(report.freed);
-                caption = report.summary.headline.clone();
+                let removed = report.trashed + report.deleted;
+                caption = match (removed, report.still.len()) {
+                    (0, 0) => report.summary.headline.clone(),
+                    (n, 0) => format!("{} removed", plural_items(n)),
+                    (n, m) => format!("{n} removed \u{b7} {m} left"),
+                };
+                full = Some(
+                    std::iter::once(report.summary.headline.as_str())
+                        .chain(report.summary.notes.iter().map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
                 primary = Some(("Scan again".to_owned(), true));
+                if can_retry(report) {
+                    secondary = Some("Try again");
+                }
             }
         }
+        let locked = self.password_count(state);
         hero.big.setStringValue(&ns(&big));
         hero.caption.setStringValue(&ns(&caption));
-        hero.big.setAccessibilityLabel(Some(&ns(&format!("{big}. {caption}"))));
+        hero.caption.setToolTip(Some(&ns(full.as_deref().unwrap_or(&caption))));
+        hero.big.setAccessibilityLabel(Some(&ns(&format!("{big}. {}", full.as_deref().unwrap_or(&caption)))));
+        hero.info.setToolTip(Some(&ns(&tip)));
         hero.bar.setHidden(bar.is_none() && !indeterminate);
         hero.bar.setIndeterminate(indeterminate);
         if let Some(fraction) = bar {
@@ -1719,6 +1922,98 @@ impl Inner {
         hero.secondary.setHidden(secondary.is_none());
         if let Some(title) = secondary {
             hero.secondary.setTitle(&ns(title));
+        }
+        // Looked up again each time, so the colour follows light and dark.
+        hero.lock.setImage(cards::tinted("lock.shield", 14.0, &NSColor::systemOrangeColor()).as_deref());
+        hero.lock.setHidden(locked == 0);
+        hero.badge.setHidden(locked == 0);
+        hero.count.setStringValue(&ns(&if locked > 99 { "99+".to_owned() } else { locked.to_string() }));
+        self.hero_layout();
+    }
+
+    /// Puts the hero's controls where the width and what is showing need them: the buttons
+    /// at the right edge, the text taking what is left.
+    fn hero_layout(&self) {
+        let hero = &self.hero;
+        let width = hero.card.bounds().size.width;
+        let mut right = width - 12.0;
+        let top = (HERO_H - 28.0) / 2.0 - 2.0;
+        if !hero.primary.isHidden() {
+            hero.primary.setFrame(rect(right - 88.0, top, 88.0, 28.0));
+            right -= 94.0;
+        }
+        if !hero.lock.isHidden() {
+            hero.lock.setFrame(rect(right - 36.0, top, 36.0, 28.0));
+            hero.badge.setFrame(rect(right - 12.0, top - 1.0, 14.0, 14.0));
+            right -= 42.0;
+        }
+        if !hero.secondary.isHidden() {
+            hero.secondary.setFrame(rect(right - 54.0, top + 3.0, 54.0, 22.0));
+            right -= 58.0;
+        }
+        let room = (right - 14.0 - 8.0).max(60.0);
+        hero.big.setFrame(rect(14.0, 7.0, room, 28.0));
+        hero.caption.setFrame(rect(14.0, 35.0, room, 15.0));
+        let text = hero.big.attributedStringValue().size().width.ceil();
+        let has_tip = hero.info.toolTip().is_some_and(|t| t.length() > 0);
+        hero.info.setFrame(rect(14.0 + text + 6.0, 13.0, 16.0, 16.0));
+        hero.info.setHidden(!has_tip || text + 24.0 > room);
+        hero.bar.setFrame(rect(14.0, HERO_H - 13.0, width - 28.0, 6.0));
+    }
+
+    /// Opens or closes the rest of a category's items.
+    fn more(&self, tag: isize) {
+        let Some(id) = CardId::from_tag(tag) else { return };
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.more.remove(&id) {
+                state.more.insert(id);
+            }
+        }
+        self.reload();
+    }
+
+    /// The lock button: removes what needs the Mac's password, in one category (its index)
+    /// or everywhere (-1). The system's own dialog is the confirmation, and it is shown once
+    /// for the whole batch. After a cleanup it retries what is waiting for the password.
+    fn lock(&self, tag: isize) {
+        enum Next {
+            Remove(Vec<Request>, Vec<PathBuf>),
+            Waiting,
+            Nothing,
+        }
+        let next = {
+            let state = self.state.borrow();
+            match &state.clutter.state {
+                ClutterState::Results if state.section == Section::Clutter => {
+                    let mut requests = Vec::new();
+                    for (index, result) in state.clutter.scan.categories.iter().enumerate() {
+                        if (tag >= 0 && index as isize != tag) || result.category.action() != Action::Trash {
+                            continue;
+                        }
+                        for item in result.items.iter().filter(|i| i.selected && i.locked) {
+                            requests.push(Request {
+                                path: item.path.clone(),
+                                size: item.size,
+                                action: result.category.action(),
+                            });
+                        }
+                    }
+                    let announced = requests.iter().map(|r| r.path.clone()).collect();
+                    if requests.is_empty() { Next::Nothing } else { Next::Remove(requests, announced) }
+                }
+                ClutterState::Report(_) => Next::Waiting,
+                _ => Next::Nothing,
+            }
+        };
+        match next {
+            Next::Nothing => {}
+            Next::Waiting => self.start_password_and_draw(),
+            Next::Remove(requests, announced) => {
+                self.state.borrow_mut().clutter.state = ClutterState::Removing;
+                self.start_removal(requests, announced);
+                self.render();
+            }
         }
     }
 
@@ -1752,11 +2047,23 @@ impl Inner {
         let Some(id) = CardId::from_tag(tag) else { return };
         {
             let mut state = self.state.borrow_mut();
-            if !state.expanded.remove(&id) {
+            if state.expanded.remove(&id) {
+                state.more.remove(&id);
+            } else {
+                // One category open at a time in Clutter: opening one closes the last.
+                if matches!(id, CardId::Category(_)) {
+                    state.expanded.retain(|c| !matches!(c, CardId::Category(_)));
+                    state.more.clear();
+                }
                 state.expanded.insert(id);
             }
         }
         self.reload();
+        // Whatever opened is brought fully into view.
+        let at = self.state.borrow().entries.iter().position(|e| matches!(&e.row, Row::Card(c) if *c == id));
+        if let Some(at) = at {
+            self.table.scrollRectToVisible(self.table.rectOfRow(at as NSInteger));
+        }
     }
 
     fn entries(&self) -> Vec<Entry> {
@@ -1845,7 +2152,6 @@ impl Inner {
             ClutterState::Idle => {
                 self.waiting_rows(state, out);
                 out.extend(Category::ALL.iter().map(|c| Row::Preview(*c)));
-                out.push(Row::Note("This frees disk space only. It does not make your Mac faster.".to_owned(), false));
             }
             ClutterState::Scanning(_) => out.extend(Category::ALL.iter().map(|c| Row::Preview(*c))),
             ClutterState::Confirm(title, text) => {
@@ -1861,7 +2167,14 @@ impl Inner {
                 let removing = matches!(clutter.state, ClutterState::Removing);
                 let mut any = false;
                 for (cat, result) in scan.categories.iter().enumerate() {
-                    if result.items.is_empty() || (removing && result.selected().0 == 0) {
+                    let part = |r: &blankr_core::cleaner::CategoryResult| {
+                        if state.job.is_empty() {
+                            r.selected().0 > 0
+                        } else {
+                            r.items.iter().any(|i| state.job.contains(&i.path))
+                        }
+                    };
+                    if result.items.is_empty() || (removing && !part(result)) {
                         continue;
                     }
                     any = true;
@@ -1876,10 +2189,7 @@ impl Inner {
                 }
                 if let Some(text) = scan.skipped.text("macOS") {
                     out.push(Row::Note(text, false));
-                    let why = format!(
-                        "Full Disk Access lets {} read these folders. It is only needed for them.",
-                        native::program_name()
-                    );
+                    let why = "Full Disk Access lets the Cleaner read them.".to_owned();
                     self.access_rows(state, &why, Act::ScanSkipped, out);
                 }
                 if scan.cancelled {
@@ -1950,22 +2260,23 @@ impl Inner {
         if !summary.removed.is_empty() {
             out.push(Row::Result(Kind::Done));
         }
-        if report.still.iter().any(|f| f.reason == Reason::NeedsAdmin) {
-            out.push(Row::Result(Kind::Permission));
+        for kind in [Kind::Permission, Kind::AppManagement, Kind::Locked, Kind::Problem] {
+            if report.still.iter().any(|f| Kind::of(&f.reason) == kind) {
+                out.push(Row::Result(kind));
+            }
         }
-        if report.still.iter().any(|f| f.reason != Reason::NeedsAdmin) {
-            out.push(Row::Result(Kind::Problem));
+        // In Clutter the notes are the top row's tooltip instead.
+        if with_title {
+            out.extend(summary.notes.iter().map(|n| Row::Note(n.clone(), false)));
         }
-        out.extend(summary.notes.iter().map(|n| Row::Note(n.clone(), false)));
         for fix in &summary.fixes {
             if fix.fix == Fix::FullDiskAccess {
                 self.access_rows(state, &fix.why, Act::TryAgain, out);
             }
         }
-        // Try again is for what a second go can help: not what waits for a permission.
-        let retry =
-            report.still.iter().any(|f| matches!(f.reason, Reason::InUse | Reason::ReadOnly | Reason::Other(_)));
-        if retry {
+        // Try again is for what a second go can help: not what waits for a permission. In
+        // Clutter it is a button in the top row instead.
+        if with_title && can_retry(report) {
             out.push(Row::Actions(vec![Act::TryAgain]));
         }
     }
@@ -1977,14 +2288,14 @@ impl Inner {
             Row::App(_) => 46.0,
             Row::Note(text, _) => wrapped(text, cw() - 8.0, 11.0).1 + 6.0,
             Row::Quit(text) => wrapped(text, cw() - 8.0, 12.0).1 + 38.0,
-            Row::Preview(_) => 50.0,
+            Row::Preview(_) => HEAD,
             Row::Notice { title, text, .. } => {
                 16.0 + wrapped(title, cw() - 24.0, 14.0).1 + 8.0 + wrapped(text, cw() - 24.0, 11.5).1 + 14.0
             }
             Row::Card(id) => self.card_spec(state, *id).map_or(0.0, |s| s.height()),
             Row::Result(kind) => self.result_spec(state, *kind).map_or(0.0, |s| s.height()),
         };
-        h + GAP
+        h + gap_of(state, row)
     }
 
     fn icon(&self, path: &std::path::Path) -> Option<Retained<NSImage>> {
@@ -2007,17 +2318,18 @@ impl Inner {
                 let scan = &state.clutter.scan;
                 let result = scan.categories.iter().find(|c| c.category == category)?;
                 let look = category_look(category);
-                let (locked, _) = result.selected_locked();
-                let mut subtitle = plural_items(result.items.len());
-                if locked > 0 {
-                    subtitle.push_str(&format!(" \u{b7} {locked} need your password"));
-                }
+                let subtitle = plural_items(result.items.len());
+                let lock_total = result.items.iter().filter(|i| i.locked && result.removable(i)).count();
+                let lock_ticked = if category.action() == Action::Trash { result.selected_locked().0 } else { 0 };
+                let showing_all = state.more.contains(&id);
+                let cap = if showing_all { SHOWN_ITEMS } else { FIRST_ITEMS };
+                let total_items = result.items.len();
                 let index = scan.categories.iter().position(|c| c.category == category)?;
                 let items = result
                     .items
                     .iter()
                     .enumerate()
-                    .take(SHOWN_ITEMS)
+                    .take(cap)
                     .map(|(idx, item)| ItemSpec {
                         tag: item_tag(index, idx),
                         name: item.name.clone(),
@@ -2032,10 +2344,11 @@ impl Inner {
                             Lock::CannotEmpty
                         },
                         tickable: result.removable(item) && !busy,
+                        is_dir: item.path.is_dir(),
                         path: item.path.clone(),
                     })
                     .collect();
-                let hidden = result.items.len().saturating_sub(SHOWN_ITEMS);
+                let hidden = total_items.saturating_sub(cap);
                 Some(CardSpec {
                     id,
                     symbol: look.symbol,
@@ -2051,6 +2364,14 @@ impl Inner {
                     items,
                     hidden,
                     ticks_enabled: !busy && result.items.iter().any(|i| result.removable(i)),
+                    compact: true,
+                    index,
+                    lock_total,
+                    lock_ticked,
+                    busy,
+                    more_label: (total_items > FIRST_ITEMS)
+                        .then(|| if showing_all { "Show fewer".to_owned() } else { format!("Show all {total_items}") }),
+                    showing_all,
                 })
             }
             CardId::Class(class) => {
@@ -2096,6 +2417,7 @@ impl Inner {
                             selected: f.selected,
                             lock: if f.locked { Lock::Password } else { Lock::None },
                             tickable: true,
+                            is_dir: false,
                             path: f.path.clone(),
                         }
                     })
@@ -2115,6 +2437,13 @@ impl Inner {
                     items,
                     hidden: found.len().saturating_sub(SHOWN_ITEMS),
                     ticks_enabled: true,
+                    compact: false,
+                    index: 0,
+                    lock_total: 0,
+                    lock_ticked: 0,
+                    busy: false,
+                    more_label: None,
+                    showing_all: false,
                 })
             }
         }
@@ -2135,6 +2464,7 @@ impl Inner {
     fn result_spec(&self, state: &State, kind: Kind) -> Option<ResultSpec> {
         let report = self.current_report(state)?;
         let summary = &report.summary;
+        let compact = state.section == Section::Clutter;
         match kind {
             Kind::Done => {
                 let count = summary.removed.len() + summary.removed_more;
@@ -2146,7 +2476,13 @@ impl Inner {
                 let mut lines: Vec<ResultLine> = summary
                     .removed
                     .iter()
-                    .map(|r| ResultLine { name: r.clone(), place: String::new(), why: String::new(), path: None })
+                    .map(|r| ResultLine {
+                        name: r.clone(),
+                        place: String::new(),
+                        why: String::new(),
+                        path: None,
+                        offer: Offer::None,
+                    })
                     .collect();
                 if summary.removed_more > 0 {
                     lines.push(ResultLine {
@@ -2154,7 +2490,16 @@ impl Inner {
                         place: String::new(),
                         why: String::new(),
                         path: None,
+                        offer: Offer::None,
                     });
+                }
+                let tip = if compact {
+                    lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join("\n")
+                } else {
+                    String::new()
+                };
+                if compact {
+                    lines.clear();
                 }
                 Some(ResultSpec {
                     kind,
@@ -2163,29 +2508,107 @@ impl Inner {
                     note: String::new(),
                     lines,
                     button: None,
+                    compact,
+                    count,
+                    tip,
+                })
+            }
+            Kind::AppManagement => {
+                let lines: Vec<ResultLine> = report
+                    .still
+                    .iter()
+                    .filter(|f| Kind::of(&f.reason) == kind)
+                    .take(FIRST_ITEMS)
+                    .map(|f| ResultLine {
+                        name: f.name(),
+                        place: String::new(),
+                        why: String::new(),
+                        path: Some(f.path.clone()),
+                        offer: Offer::None,
+                    })
+                    .collect();
+                let count = report.still.iter().filter(|f| Kind::of(&f.reason) == kind).count();
+                let tip = summary.fixes.iter().find(|x| x.fix == Fix::AppManagement).map(|x| x.why.clone());
+                (count > 0).then(|| ResultSpec {
+                    kind,
+                    title: "Needs App Management".to_owned(),
+                    subtitle: plural_items(count),
+                    note: "macOS only lets apps you allow remove apps.".to_owned(),
+                    lines,
+                    button: None,
+                    compact: true,
+                    tip: tip.unwrap_or_default(),
+                    count,
+                })
+            }
+            Kind::Locked => {
+                let lines: Vec<ResultLine> = report
+                    .still
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| Kind::of(&f.reason) == kind)
+                    .take(SHOWN_ITEMS)
+                    .map(|(at, f)| ResultLine {
+                        name: f.name(),
+                        place: String::new(),
+                        why: String::new(),
+                        path: Some(f.path.clone()),
+                        offer: if state.unlocking.as_ref() == Some(&f.path) {
+                            Offer::Confirm(at)
+                        } else {
+                            Offer::Unlock(at)
+                        },
+                    })
+                    .collect();
+                let count = report.still.iter().filter(|f| Kind::of(&f.reason) == kind).count();
+                let tip = summary.fixes.iter().find(|x| x.fix == Fix::Unlock).map(|x| x.why.clone());
+                (count > 0).then(|| ResultSpec {
+                    kind,
+                    title: "Locked".to_owned(),
+                    subtitle: plural_items(count),
+                    note: "Their owner locked them, not macOS.".to_owned(),
+                    lines,
+                    button: None,
+                    compact: true,
+                    tip: tip.unwrap_or_default(),
+                    count,
                 })
             }
             Kind::Permission | Kind::Problem => {
-                let wanted = |f: &&Failure| (f.reason == Reason::NeedsAdmin) == (kind == Kind::Permission);
+                let wanted = |f: &&Failure| Kind::of(&f.reason) == kind;
                 let failures: Vec<&Failure> = report.still.iter().filter(wanted).collect();
                 if failures.is_empty() {
                     return None;
                 }
-                let lines = failures
+                let mut lines: Vec<ResultLine> = failures
                     .iter()
                     .map(|f| ResultLine {
                         name: f.name(),
                         place: f.path.parent().map(|p| tilde(&p.to_string_lossy())).unwrap_or_default(),
                         why: if kind == Kind::Problem { f.reason.text(Os::Mac) } else { String::new() },
                         path: Some(f.path.clone()),
+                        offer: Offer::None,
                     })
                     .collect();
+                if compact && lines.len() > FIRST_ITEMS {
+                    let more = lines.len() - FIRST_ITEMS;
+                    lines.truncate(FIRST_ITEMS);
+                    lines.push(ResultLine {
+                        name: format!("and {more} more"),
+                        place: String::new(),
+                        why: String::new(),
+                        path: None,
+                        offer: Offer::None,
+                    });
+                }
                 let (title, note, button) = if kind == Kind::Permission {
                     let why = summary.fixes.iter().find(|x| x.fix == Fix::Password).map(|x| x.why.clone());
                     ("Needs your password", why.unwrap_or_default(), Some(Act::Password))
                 } else {
                     ("Could not be removed", String::new(), None)
                 };
+                let tip = if compact { note.clone() } else { String::new() };
+                let (note, button) = if compact { (String::new(), None) } else { (note, button) };
                 Some(ResultSpec {
                     kind,
                     title: title.to_owned(),
@@ -2193,6 +2616,9 @@ impl Inner {
                     note,
                     lines,
                     button,
+                    compact,
+                    count: failures.len(),
+                    tip,
                 })
             }
         }
@@ -2203,13 +2629,17 @@ impl Inner {
         let (regular, medium, semibold) = unsafe { (NSFontWeightRegular, NSFontWeightMedium, NSFontWeightSemibold) };
         let state = self.state.borrow();
         let entry = state.entries.get(row)?;
-        let height = entry.height - GAP;
+        let height = entry.height - gap_of(&state, &entry.row);
         let cell = Backdrop::new(None, &[]);
         cell.setFrame(rect(0.0, 0.0, cw(), entry.height));
         match &entry.row {
             Row::Card(id) => {
                 let spec = self.card_spec(&state, *id)?;
-                self.build_card(&cell, &spec);
+                if spec.compact {
+                    self.build_category(&cell, &spec);
+                } else {
+                    self.build_card(&cell, &spec);
+                }
             }
             Row::Result(kind) => {
                 let spec = self.result_spec(&state, *kind)?;
@@ -2219,14 +2649,14 @@ impl Inner {
                 let card = Card::new(cw(), height, Tone::Plain);
                 cell.addSubview(&card);
                 let look = category_look(*category);
-                self.badge(&card, look.symbol, &look.tint, 12.0, (height - 28.0) / 2.0);
-                let name = label(category.title(), &font(13.0, semibold), &NSColor::labelColor());
-                name.setFrame(rect(50.0, 8.0, cw() - 100.0, 17.0));
+                self.chip(&card, look.symbol, &look.tint, 10.0, (height - CHIP) / 2.0);
+                let name = label(category.title(), &font(12.5, semibold), &NSColor::labelColor());
+                name.setFrame(rect(NAME_X, 5.0, cw() - NAME_X - 40.0, 16.0));
                 card.addSubview(&name);
-                let blurb = label(category.blurb(), &font(10.5, regular), &NSColor::secondaryLabelColor());
-                blurb.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
-                blurb.setFrame(rect(50.0, 26.0, cw() - 64.0, 14.0));
+                let blurb = label(category.blurb(), &font(10.5, regular), &NSColor::tertiaryLabelColor());
+                blurb.setFrame(rect(NAME_X, 22.0, cw() - NAME_X - 40.0, 13.0));
                 card.addSubview(&blurb);
+                card.setToolTip(Some(&ns(category.blurb())));
                 // While scanning: a check for what is read, a spinner for what is being read.
                 if let ClutterState::Scanning(current) = &state.clutter.state {
                     let at = |c: &Category| Category::ALL.iter().position(|x| x == c);
@@ -2237,14 +2667,14 @@ impl Inner {
                             tick.setImage(
                                 cards::tinted("checkmark.circle.fill", 14.0, &NSColor::systemGreenColor()).as_deref(),
                             );
-                            tick.setFrame(rect(cw() - 30.0, 8.0, 18.0, 18.0));
+                            tick.setFrame(rect(cw() - 28.0, (height - 18.0) / 2.0, 18.0, 18.0));
                             card.addSubview(&tick);
                         } else if me == now {
                             let spin = NSProgressIndicator::new(mtm());
                             spin.setStyle(NSProgressIndicatorStyle::Spinning);
                             spin.setControlSize(NSControlSize::Small);
                             spin.setIndeterminate(true);
-                            spin.setFrame(rect(cw() - 30.0, 9.0, 16.0, 16.0));
+                            spin.setFrame(rect(cw() - 28.0, (height - 16.0) / 2.0, 16.0, 16.0));
                             if !reduce_motion() {
                                 // SAFETY: plain AppKit call on the main thread.
                                 unsafe { spin.startAnimation(None) };
@@ -2352,6 +2782,17 @@ impl Inner {
         let image = NSImageView::new(mtm());
         image.setImage(cards::tinted(name, 14.0, tint).as_deref());
         image.setFrame(rect(x + 5.0, y + 5.0, 18.0, 18.0));
+        card.addSubview(&image);
+    }
+
+    /// A tinted rounded square with a symbol in it: the Clutter section's one icon style.
+    fn chip(&self, card: &Card, name: &str, tint: &NSColor, x: f64, y: f64) {
+        let tile = Card::tile(CHIP, tint.colorWithAlphaComponent(0.16));
+        tile.setFrame(rect(x, y, CHIP, CHIP));
+        card.addSubview(&tile);
+        let image = NSImageView::new(mtm());
+        image.setImage(cards::tinted(name, 13.0, tint).as_deref());
+        image.setFrame(rect(x + 4.0, y + 4.0, CHIP - 8.0, CHIP - 8.0));
         card.addSubview(&image);
     }
 
@@ -2481,15 +2922,278 @@ impl Inner {
         }
     }
 
+    /// A category in the Clutter section, on one compact row: symbol, name and count, a bar
+    /// for its share, size, a lock button when something needs the password, the tick and
+    /// the disclosure. Opened, it lists the first few items (the rest on "Show all").
+    /// Columns are measured from the right edge, so every row lines up.
+    fn build_category(&self, cell: &Backdrop, spec: &CardSpec) {
+        // SAFETY: AppKit's weight constants.
+        let (regular, medium, semibold) = unsafe { (NSFontWeightRegular, NSFontWeightMedium, NSFontWeightSemibold) };
+        let w = cw();
+        let (size_x, lock_x, tick_x, chevron_x) = (w - 134.0, w - 72.0, w - 46.0, w - 24.0);
+        let card = Card::new(w, spec.height(), Tone::Plain);
+        cell.addSubview(&card);
+        // The whole header opens and closes the category; the controls sit on top of it.
+        let disclose = NSButton::new(mtm());
+        disclose.setTitle(&ns(""));
+        disclose.setBordered(false);
+        disclose.setTag(spec.id.tag());
+        // SAFETY: the list implements the action and lives as long as the button.
+        unsafe {
+            disclose.setTarget(Some(&self.list));
+            disclose.setAction(Some(sel!(blankrDisclose:)));
+        }
+        disclose.setFrame(rect(0.0, 0.0, w, HEAD));
+        let mut said = format!("{}, {}, {}", spec.title, spec.subtitle, spec.size);
+        if spec.lock_total > 0 {
+            said.push_str(&format!(", {} need your password", spec.lock_total));
+        }
+        disclose.setAccessibilityLabel(Some(&ns(&format!(
+            "{said}. {}",
+            if spec.expanded { "Hide items" } else { "Show items" }
+        ))));
+        disclose.setToolTip(Some(&ns(&spec.blurb)));
+        card.addSubview(&disclose);
+        self.chip(&card, spec.symbol, &spec.tint, 10.0, (HEAD - CHIP) / 2.0);
+        let name = label(&spec.title, &font(12.5, semibold), &NSColor::labelColor());
+        name.setFrame(rect(NAME_X, 5.0, size_x - 2.0 - NAME_X, 16.0));
+        card.addSubview(&name);
+        let count = label(&spec.subtitle, &font(10.5, regular), &NSColor::secondaryLabelColor());
+        count.setFrame(rect(NAME_X, 22.0, 64.0, 13.0));
+        card.addSubview(&count);
+        let bar_x = NAME_X + 70.0;
+        let bar = Bar::new((size_x - 8.0 - bar_x).max(20.0), spec.share, spec.tint.clone());
+        bar.setFrame(rect(bar_x, 26.5, (size_x - 8.0 - bar_x).max(20.0), 4.0));
+        card.addSubview(&bar);
+        let size = label(&spec.size, &cards::digits(12.5, medium), &NSColor::labelColor());
+        size.setAlignment(NSTextAlignment::Right);
+        size.setFrame(rect(size_x, (HEAD - 16.0) / 2.0, 56.0, 16.0));
+        card.addSubview(&size);
+        if spec.lock_total > 0 {
+            self.lock_button(&card, lock_x, (HEAD - 22.0) / 2.0, spec.index as isize, spec.lock_ticked, !spec.busy);
+        }
+        let check = self.checkbox(spec.group_tag, spec.tick, true);
+        check.setFrame(rect(tick_x, (HEAD - 18.0) / 2.0, 18.0, 18.0));
+        check.setEnabled(spec.ticks_enabled);
+        check.setAccessibilityLabel(Some(&ns(&format!("Select {}", spec.title))));
+        card.addSubview(&check);
+        let chevron = NSImageView::new(mtm());
+        chevron.setImage(cards::plain(if spec.expanded { "chevron.down" } else { "chevron.right" }, 10.0).as_deref());
+        chevron.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+        chevron.setFrame(rect(chevron_x, (HEAD - 14.0) / 2.0, 14.0, 14.0));
+        card.addSubview(&chevron);
+        if !spec.expanded {
+            return;
+        }
+        let mut y = HEAD;
+        for item in &spec.items {
+            let line = Backdrop::new(None, &[Edge::Top]);
+            line.setFrame(rect(10.0, y, w - 20.0, ROW));
+            card.addSubview(&line);
+            let tint = if item.tickable { NSColor::secondaryLabelColor() } else { NSColor::tertiaryLabelColor() };
+            let icon = NSImageView::new(mtm());
+            icon.setImage(cards::plain(if item.is_dir { "folder.fill" } else { "doc.fill" }, 11.0).as_deref());
+            icon.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+            icon.setFrame(rect(10.0 + (CHIP - 16.0) / 2.0, y + (ROW - 16.0) / 2.0, 16.0, 16.0));
+            card.addSubview(&icon);
+            let name = label(&item.name, &font(12.0, regular), &NSColor::labelColor());
+            name.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
+            name.setFrame(rect(NAME_X, y + (ROW - 16.0) / 2.0, size_x - 6.0 - NAME_X, 16.0));
+            name.setToolTip(Some(&ns(&item.path.to_string_lossy())));
+            card.addSubview(&name);
+            let size = label(&item.size, &cards::digits(11.5, regular), &tint);
+            size.setAlignment(NSTextAlignment::Right);
+            size.setFrame(rect(size_x, y + (ROW - 15.0) / 2.0, 56.0, 15.0));
+            card.addSubview(&size);
+            if item.lock != Lock::None {
+                let (tint, tip) = if item.lock == Lock::Password {
+                    (NSColor::systemOrangeColor(), "Needs your Mac password")
+                } else {
+                    (NSColor::tertiaryLabelColor(), "Belongs to another user. Finder can empty it.")
+                };
+                let lock = NSImageView::new(mtm());
+                lock.setImage(cards::tinted("lock.fill", 10.0, &tint).as_deref());
+                lock.setFrame(rect(lock_x + 5.0, y + (ROW - 12.0) / 2.0, 12.0, 12.0));
+                lock.setToolTip(Some(&ns(tip)));
+                lock.setAccessibilityLabel(Some(&ns(tip)));
+                card.addSubview(&lock);
+            }
+            let check = self.checkbox(item.tag, isize::from(item.selected), false);
+            check.setFrame(rect(tick_x, y + (ROW - 18.0) / 2.0, 18.0, 18.0));
+            check.setEnabled(item.tickable);
+            check.setAccessibilityLabel(Some(&ns(&format!("Select {}", item.name))));
+            card.addSubview(&check);
+            self.reveal_button(&card, item.tag, chevron_x - 3.0, y + (ROW - 20.0) / 2.0);
+            y += ROW;
+        }
+        if let Some(text) = &spec.more_label {
+            let more = button(text, sel!(blankrMore:), &self.list);
+            more.setBordered(false);
+            more.setTag(spec.id.tag());
+            more.setAlignment(NSTextAlignment::Left);
+            more.setFrame(rect(NAME_X - 6.0, y + 1.0, 130.0, 22.0));
+            card.addSubview(&more);
+            y += 24.0;
+        }
+        if spec.showing_all && spec.hidden > 0 {
+            let note = label(
+                &format!("+{} smaller items, included when the category is ticked", spec.hidden),
+                &font(10.5, regular),
+                &NSColor::tertiaryLabelColor(),
+            );
+            note.setFrame(rect(NAME_X, y + 2.0, w - NAME_X - 14.0, 14.0));
+            card.addSubview(&note);
+        }
+    }
+
+    /// The small amber lock button of a row (a category, or a card of results): a lock
+    /// with a shield on a soft tile, and the number of items it will remove on a badge.
+    fn lock_button(&self, card: &Card, x: f64, y: f64, tag: isize, count: usize, enabled: bool) {
+        let tile = Card::tile(22.0, NSColor::systemOrangeColor().colorWithAlphaComponent(0.16));
+        tile.setFrame(rect(x, y, 22.0, 22.0));
+        card.addSubview(&tile);
+        let button =
+            icon_button("lock.shield", 12.0, Some(&NSColor::systemOrangeColor()), Some(sel!(blankrLock:)), &self.list);
+        button.setTag(tag);
+        button.setEnabled(enabled && count > 0);
+        button.setToolTip(Some(&ns(PASSWORD_TIP)));
+        button.setAccessibilityLabel(Some(&ns(PASSWORD_TIP)));
+        button.setAccessibilityIdentifier(Some(&ns(&format!("cleaner-password-{tag}"))));
+        button.setFrame(rect(x, y, 22.0, 22.0));
+        card.addSubview(&button);
+        if count > 0 {
+            let text = if count > 99 { "99+".to_owned() } else { count.to_string() };
+            let width = if text.len() > 1 { 17.0 } else { 13.0 };
+            let badge = Card::tile(13.0, NSColor::systemOrangeColor());
+            badge.setFrame(rect(x + 22.0 - width + 4.0, y - 4.0, width, 13.0));
+            let number = label(&text, &font(8.5, unsafe { NSFontWeightSemibold }), &NSColor::whiteColor());
+            number.setAlignment(NSTextAlignment::Center);
+            number.setFrame(rect(0.0, 0.0, width, 12.5));
+            badge.addSubview(&number);
+            card.addSubview(&badge);
+        }
+    }
+
+    /// A result card in the Clutter section: one header row (symbol, title, count and size)
+    /// and, for what remains, a short list. Needs-password results carry the lock button.
+    fn build_result_compact(&self, cell: &Backdrop, spec: &ResultSpec) {
+        // SAFETY: AppKit's weight constants.
+        let (regular, semibold) = unsafe { (NSFontWeightRegular, NSFontWeightSemibold) };
+        let w = cw();
+        let tone = match spec.kind {
+            Kind::Done => Tone::Good,
+            Kind::Permission | Kind::AppManagement | Kind::Locked => Tone::Permission,
+            Kind::Problem => Tone::Problem,
+        };
+        let card = Card::new(w, spec.height(), tone);
+        cell.addSubview(&card);
+        let (symbol, said) = match spec.kind {
+            Kind::Done => ("checkmark.circle.fill", "Done"),
+            Kind::Permission => ("lock.fill", "Needs permission"),
+            Kind::AppManagement => ("hand.raised.fill", "Needs App Management"),
+            Kind::Locked => ("lock.fill", "Locked"),
+            Kind::Problem => ("exclamationmark.circle.fill", "Could not be removed"),
+        };
+        let icon = NSImageView::new(mtm());
+        icon.setImage(cards::tinted(symbol, 15.0, &tone.color()).as_deref());
+        icon.setFrame(rect(10.0, (RESULT_HEAD - 20.0) / 2.0, 20.0, 20.0));
+        icon.setAccessibilityLabel(Some(&ns(said)));
+        card.addSubview(&icon);
+        let lock = spec.kind == Kind::Permission;
+        let right = if lock { w - 12.0 - 30.0 } else { w - 12.0 };
+        let sub = label(&spec.subtitle, &cards::digits(11.0, regular), &NSColor::secondaryLabelColor());
+        sub.setAlignment(NSTextAlignment::Right);
+        sub.setFrame(rect(right - 110.0, (RESULT_HEAD - 14.0) / 2.0, 110.0, 14.0));
+        card.addSubview(&sub);
+        let title = label(&spec.title, &font(13.0, semibold), &NSColor::labelColor());
+        title.setFrame(rect(NAME_X - 10.0 + 4.0, (RESULT_HEAD - 16.0) / 2.0, right - 114.0 - NAME_X, 16.0));
+        card.addSubview(&title);
+        if !spec.tip.is_empty() {
+            card.setToolTip(Some(&ns(&spec.tip)));
+        }
+        if lock {
+            self.lock_button(&card, w - 34.0, (RESULT_HEAD - 22.0) / 2.0, -1, spec.count, true);
+        }
+        let mut y = RESULT_HEAD;
+        if !spec.note.is_empty() {
+            let caption = label(&spec.note, &font(10.5, regular), &NSColor::secondaryLabelColor());
+            caption.setFrame(rect(NAME_X - 6.0, y - 3.0, w - NAME_X - 6.0, 14.0));
+            if !spec.tip.is_empty() {
+                caption.setToolTip(Some(&ns(&spec.tip)));
+            }
+            card.addSubview(&caption);
+            y += 18.0;
+        }
+        for line in &spec.lines {
+            let h = spec.line_height(line);
+            let row = Backdrop::new(None, &[Edge::Top]);
+            row.setFrame(rect(10.0, y, w - 20.0, h));
+            card.addSubview(&row);
+            let name = label(&line.name, &font(12.0, regular), &NSColor::labelColor());
+            name.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
+            let narrow = matches!(line.offer, Offer::Unlock(_));
+            let name_width = w - NAME_X - 20.0 - if narrow { UNLOCK_WIDTH } else { 0.0 };
+            name.setFrame(rect(NAME_X - 6.0, y + if narrow { 6.0 } else { 4.0 }, name_width, 16.0));
+            card.addSubview(&name);
+            match line.offer {
+                Offer::Unlock(at) => {
+                    let unlock = button("Unlock and remove", sel!(blankrUnlock:), &self.list);
+                    unlock.setTag(at as isize);
+                    unlock.setAccessibilityLabel(Some(&ns(&format!("Unlock and remove {}", line.name))));
+                    unlock.setFrame(rect(w - 10.0 - UNLOCK_WIDTH, y + 3.0, UNLOCK_WIDTH, 22.0));
+                    card.addSubview(&unlock);
+                }
+                Offer::Confirm(at) => {
+                    let ask = label("Unlock and move to Trash?", &font(10.5, semibold), &tone.color());
+                    ask.setFrame(rect(NAME_X - 6.0, y + 28.0, w - NAME_X - 12.0 - 136.0, 14.0));
+                    ask.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+                    card.addSubview(&ask);
+                    let cancel = button("Cancel", sel!(blankrUnlockCancel:), &self.list);
+                    cancel.setFrame(rect(w - 10.0 - 66.0 - 62.0, y + 24.0, 60.0, 22.0));
+                    card.addSubview(&cancel);
+                    let go = button("Unlock", sel!(blankrUnlockGo:), &self.list);
+                    go.setTag(at as isize);
+                    go.setHasDestructiveAction(true);
+                    go.setAccessibilityLabel(Some(&ns(&format!("Confirm: unlock and remove {}", line.name))));
+                    go.setFrame(rect(w - 10.0 - 66.0, y + 24.0, 66.0, 22.0));
+                    card.addSubview(&go);
+                }
+                Offer::None => {}
+            }
+            if !line.why.is_empty() {
+                let why = label(&line.why, &font(10.5, regular), &NSColor::secondaryLabelColor());
+                why.setFrame(rect(NAME_X - 6.0, y + 20.0, w - NAME_X - 20.0, 13.0));
+                why.setToolTip(Some(&ns(&line.why)));
+                card.addSubview(&why);
+            }
+            if let Some(path) = &line.path {
+                name.setToolTip(Some(&ns(&path.to_string_lossy())));
+            }
+            y += h;
+        }
+        if spec.kind == Kind::AppManagement {
+            let settings = button("Open Settings", sel!(blankrSettings:), &self.list);
+            settings.setFrame(rect(NAME_X - 6.0, y + 4.0, 104.0, 22.0));
+            card.addSubview(&settings);
+            let retry = button(Act::TryAgain.label(), sel!(blankrAct:), &self.list);
+            retry.setTag(Act::ALL.iter().position(|a| *a == Act::TryAgain).unwrap_or(0) as isize);
+            retry.setFrame(rect(NAME_X - 6.0 + 110.0, y + 4.0, 78.0, 22.0));
+            card.addSubview(&retry);
+        }
+    }
+
     /// A result card: success (green), needs permission (amber, with its button) or could
     /// not be removed (red, with the reason under each item).
     fn build_result(&self, cell: &Backdrop, spec: &ResultSpec) {
+        if spec.compact {
+            return self.build_result_compact(cell, spec);
+        }
         // SAFETY: AppKit's weight constants.
         let (regular, semibold) = unsafe { (NSFontWeightRegular, NSFontWeightSemibold) };
         let height = spec.height();
         let tone = match spec.kind {
             Kind::Done => Tone::Good,
-            Kind::Permission => Tone::Permission,
+            Kind::Permission | Kind::AppManagement | Kind::Locked => Tone::Permission,
             Kind::Problem => Tone::Problem,
         };
         let card = Card::new(cw(), height, tone);
@@ -2497,7 +3201,7 @@ impl Inner {
         let tint = tone.color();
         let symbol = match spec.kind {
             Kind::Done => "checkmark.circle.fill",
-            Kind::Permission => "lock.fill",
+            Kind::Permission | Kind::AppManagement | Kind::Locked => "lock.fill",
             Kind::Problem => "exclamationmark.triangle.fill",
         };
         let icon = NSImageView::new(mtm());
@@ -2505,7 +3209,7 @@ impl Inner {
         icon.setFrame(rect(12.0, 10.0, 24.0, 24.0));
         icon.setAccessibilityLabel(Some(&ns(match spec.kind {
             Kind::Done => "Done",
-            Kind::Permission => "Needs permission",
+            Kind::Permission | Kind::AppManagement | Kind::Locked => "Needs permission",
             Kind::Problem => "Could not be removed",
         })));
         card.addSubview(&icon);
@@ -2575,7 +3279,7 @@ impl Inner {
         button
     }
 
-    fn reveal_button(&self, cell: &Backdrop, tag: isize, x: f64, y: f64) {
+    fn reveal_button(&self, cell: &NSView, tag: isize, x: f64, y: f64) {
         // SAFETY: AppKit's weight constant.
         let weight = unsafe { NSFontWeightRegular };
         let image = symbol("magnifyingglass", 11.0, weight);
@@ -2611,6 +3315,7 @@ struct ItemSpec {
     selected: bool,
     lock: Lock,
     tickable: bool,
+    is_dir: bool,
     path: PathBuf,
 }
 
@@ -2637,15 +3342,35 @@ struct CardSpec {
     /// Items that are not listed (but are ticked with the card).
     hidden: usize,
     ticks_enabled: bool,
+    /// The Clutter section's one-line rows (the apps' classes keep the roomy card).
+    compact: bool,
+    /// Where the category is in the scan (what its lock button acts on).
+    index: usize,
+    /// Items that need the password, and how many of them are ticked.
+    lock_total: usize,
+    lock_ticked: usize,
+    busy: bool,
+    /// "Show all N" or "Show fewer", when there is more than the first few.
+    more_label: Option<String>,
+    showing_all: bool,
 }
 
 impl CardSpec {
     fn head_height(&self) -> f64 {
-        56.0
+        if self.compact { HEAD } else { 56.0 }
     }
 
     fn height(&self) -> f64 {
         let mut h = self.head_height();
+        if self.compact {
+            if self.expanded {
+                h += self.items.len() as f64 * ROW;
+                h += if self.more_label.is_some() { 24.0 } else { 0.0 };
+                h += if self.showing_all && self.hidden > 0 { 20.0 } else { 0.0 };
+                h += 6.0;
+            }
+            return h;
+        }
         if self.expanded {
             h += 2.0;
             if !self.blurb.is_empty() {
@@ -2665,7 +3390,33 @@ impl CardSpec {
 enum Kind {
     Done,
     Permission,
+    /// macOS "App Management": switched on in System Settings, then tried again.
+    AppManagement,
+    /// Locked by its owner: unlocked and removed one at a time, after a confirmation.
+    Locked,
     Problem,
+}
+
+impl Kind {
+    /// The card a failure belongs to.
+    fn of(reason: &Reason) -> Kind {
+        match reason {
+            Reason::NeedsAdmin => Kind::Permission,
+            Reason::AppManagement => Kind::AppManagement,
+            Reason::Locked => Kind::Locked,
+            _ => Kind::Problem,
+        }
+    }
+}
+
+/// What a line of a locked item offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Offer {
+    None,
+    /// "Unlock and remove", for the item at this place in the report.
+    Unlock(usize),
+    /// The same, asking to be sure.
+    Confirm(usize),
 }
 
 struct ResultLine {
@@ -2673,6 +3424,7 @@ struct ResultLine {
     place: String,
     why: String,
     path: Option<PathBuf>,
+    offer: Offer,
 }
 
 struct ResultSpec {
@@ -2682,10 +3434,23 @@ struct ResultSpec {
     note: String,
     lines: Vec<ResultLine>,
     button: Option<Act>,
+    /// The Clutter section's short card (no paragraph; the details are a tooltip).
+    compact: bool,
+    tip: String,
+    /// How many items the card is about.
+    count: usize,
 }
 
 impl ResultSpec {
     fn line_height(&self, line: &ResultLine) -> f64 {
+        if self.compact {
+            return match line.offer {
+                Offer::Confirm(_) => 52.0,
+                Offer::Unlock(_) => 28.0,
+                Offer::None if line.why.is_empty() => 24.0,
+                Offer::None => 38.0,
+            };
+        }
         let mut h = 24.0;
         if !line.place.is_empty() {
             h += 15.0;
@@ -2697,6 +3462,12 @@ impl ResultSpec {
     }
 
     fn height(&self) -> f64 {
+        if self.compact {
+            let lines: f64 = self.lines.iter().map(|l| self.line_height(l)).sum();
+            let caption = if self.note.is_empty() { 0.0 } else { 18.0 };
+            let buttons = if self.kind == Kind::AppManagement { 30.0 } else { 0.0 };
+            return RESULT_HEAD + caption + lines + buttons + if lines > 0.0 { 6.0 } else { 0.0 };
+        }
         let mut h = 48.0;
         if !self.note.is_empty() {
             h += wrapped(&self.note, cw() - 28.0, 10.5).1 + 6.0;
@@ -2707,6 +3478,20 @@ impl ResultSpec {
         }
         h + 8.0
     }
+}
+
+/// Space after a row: the Clutter section's rows sit closer together.
+fn gap_of(state: &State, row: &Row) -> f64 {
+    match row {
+        Row::Card(CardId::Category(_)) | Row::Preview(_) => TIGHT,
+        Row::Result(_) if state.section == Section::Clutter => TIGHT,
+        _ => GAP,
+    }
+}
+
+/// Whether a second go could help with something that is still there.
+fn can_retry(report: &Report) -> bool {
+    report.still.iter().any(|f| matches!(f.reason, Reason::InUse | Reason::ReadOnly | Reason::Other(_)))
 }
 
 fn plural_items(n: usize) -> String {
@@ -2756,7 +3541,7 @@ fn tilde(path: &str) -> String {
 /// Test builds only: `BLANKR_TEST_CLEANER=dir;step,step,...` drives the tab and saves
 /// pictures of it, so that it can be checked without a person clicking. Steps: `shot:name`,
 /// `section:apps|clutter`, `sort:size|name`, `review:App name`, `scan`, `back`, `primary`,
-/// `secondary`, `tickall`, `bottom`, `act:OpenAccess` (or any other button's name) and `stage:granted|idle`.
+/// `secondary`, `tickall`, `bottom`, `more:<category>` (show all its items), `lock:<category index or -1>`, `unlock:<place in the report>` (asks), `unlockgo:<place>`, `act:OpenAccess` (or any other button's name) and `stage:granted|idle`.
 #[cfg(feature = "test-hooks")]
 fn test_script() {
     thread_local!(static STARTED: Cell<bool> = const { Cell::new(false) });
@@ -2828,6 +3613,25 @@ fn run_step(dir: String, steps: Vec<String>, at: usize) {
                     }
                     i.render();
                 }
+                "open" => {
+                    if let Some(c) = Category::ALL.iter().find(|c| c.title().to_lowercase().contains(value)) {
+                        i.disclose(CardId::Category(*c).tag());
+                    }
+                }
+                "scanning" => {
+                    let at = Category::ALL.iter().find(|c| c.title().to_lowercase().contains(value)).copied();
+                    i.state.borrow_mut().clutter.state = ClutterState::Scanning(at);
+                    i.render();
+                }
+                "more" => {
+                    if let Some(c) = Category::ALL.iter().find(|c| c.title().to_lowercase().contains(value)) {
+                        i.state.borrow_mut().more.insert(CardId::Category(*c));
+                        i.reload();
+                    }
+                }
+                "unlock" => i.ask_unlock(value.parse().ok()),
+                "unlockgo" => i.unlock_and_remove(value.parse().unwrap_or(0)),
+                "lock" => i.lock(value.parse().unwrap_or(-1)),
                 "primary" => i.primary(),
                 "secondary" => i.secondary(),
                 "act" => {

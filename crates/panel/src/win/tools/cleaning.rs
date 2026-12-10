@@ -28,6 +28,7 @@ use blankr_ui::win::{
     invalidate, stop_timer, test_directory,
 };
 
+use super::super::permissions::Blocked;
 use super::keep_awake::Awake;
 
 const TICK: f64 = 0.1;
@@ -352,8 +353,7 @@ impl Tool for Cleaning {
         let hooks = if test_directory().is_some() {
             Vec::new()
         } else {
-            hooks(session.locks_pointer)
-                .ok_or_else(|| Note::new("Windows didn't allow the keyboard to be switched off. Try again."))?
+            hooks(session.locks_pointer).ok_or_else(|| Note::new(Blocked::KeyboardLock.why()))?
         };
         let seconds = session.remaining(now());
         let active = Active {

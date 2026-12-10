@@ -9,7 +9,7 @@ use blankr_core::cleaner::{Category, Class};
 use blankr_ui::mac::{rect, separator, symbol};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSColor, NSFontWeightSemibold, NSImage, NSView};
+use objc2_app_kit::{NSBezierPath, NSColor, NSFont, NSFontWeight, NSFontWeightSemibold, NSImage, NSView};
 use objc2_foundation::NSRect;
 
 /// How a status card is tinted.
@@ -177,8 +177,8 @@ pub fn class_look(class: Class) -> Look {
 pub fn tinted(name: &str, size: f64, tint: &NSColor) -> Option<Retained<NSImage>> {
     // SAFETY: AppKit's weight constant.
     let weight = unsafe { NSFontWeightSemibold };
-    if name == "checkmark.circle.fill" {
-        // The check in white on a disc of the colour.
+    if name == "checkmark.circle.fill" || name == "exclamationmark.circle.fill" {
+        // The mark in white on a disc of the colour.
         return blankr_ui::mac::colored_symbol(name, size, weight, &[&NSColor::whiteColor(), tint]);
     }
     blankr_ui::mac::colored_symbol(name, size, weight, &[tint])
@@ -188,4 +188,9 @@ pub fn tinted(name: &str, size: f64, tint: &NSColor) -> Option<Retained<NSImage>
 pub fn plain(name: &str, size: f64) -> Option<Retained<NSImage>> {
     // SAFETY: AppKit's weight constant.
     symbol(name, size, unsafe { NSFontWeightSemibold })
+}
+
+/// The system font with digits of equal width, so sizes line up in a column.
+pub fn digits(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
+    NSFont::monospacedDigitSystemFontOfSize_weight(size, weight)
 }

@@ -167,6 +167,7 @@ pub fn reason_for(refusal: Refusal) -> Reason {
     match refusal {
         Refusal::NotYours => Reason::NeedsAdmin,
         Refusal::SystemProtected => Reason::SystemProtected,
+        Refusal::Locked => Reason::Locked,
         Refusal::Gone => Reason::Gone,
         other => Reason::Kept(other.text().to_owned()),
     }

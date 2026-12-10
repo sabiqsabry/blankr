@@ -6,8 +6,9 @@ use std::ffi::c_void;
 
 #[cfg(test)]
 use blankr_core::apps::format_size;
-use blankr_core::apps::{Proc, Root, STATUS_LAYER, group, inside, is_essential, is_window, owners};
+use blankr_core::apps::{Proc, Root, STATUS_LAYER, group, inside, is_dialog, is_essential, is_window, owners};
 use blankr_ui::mac::ns;
+use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
@@ -113,31 +114,121 @@ pub struct Item {
     pub helpers: Vec<i32>,
 }
 
-pub fn snapshot() -> Vec<Item> {
-    let apps = running();
-    let roots: Vec<Root> =
-        apps.iter().map(|a| Root { pid: a.pid as u32, key: a.pid.to_string(), bundle: a.bundle.clone() }).collect();
+/// What the process table says about one app: found off the main thread.
+pub struct Reading {
+    pub memory: u64,
+    pub processes: usize,
+    pub helpers: Vec<i32>,
+}
+
+/// The front process of each app, for [`measure`].
+pub fn roots(apps: &[Running]) -> Vec<Root> {
+    apps.iter().map(|a| Root { pid: a.pid as u32, key: a.pid.to_string(), bundle: a.bundle.clone() }).collect()
+}
+
+/// The slow part of a read: every process (libproc), and the memory of those that belong
+/// to an app. Touches nothing of AppKit, so it can run on any thread; one `Reading` for
+/// each root, in the same order.
+pub fn measure(roots: &[Root]) -> Vec<Reading> {
     let mut procs = processes();
-    let owner = owners(&procs, &roots);
+    let owner = owners(&procs, roots);
     for (p, owner) in procs.iter_mut().zip(owner) {
         if owner.is_some() {
             p.memory = footprint(p.pid as i32);
         }
     }
-    let families = group(&procs, &roots);
+    let families = group(&procs, roots);
     let path: HashMap<u32, &str> = procs.iter().map(|p| (p.pid, p.path.as_str())).collect();
-    apps.into_iter()
+    roots
+        .iter()
         .zip(families)
-        .map(|(app, family)| {
+        .map(|(root, family)| {
             let helpers = family
                 .pids
                 .iter()
-                .filter(|&&pid| pid != app.pid as u32 && path.get(&pid).is_some_and(|p| inside(p, &app.bundle)))
+                .filter(|&&pid| pid != root.pid && path.get(&pid).is_some_and(|p| inside(p, &root.bundle)))
                 .map(|&pid| pid as i32)
                 .collect();
-            Item { memory: family.memory, processes: family.pids.len(), helpers, app }
+            Reading { memory: family.memory, processes: family.pids.len(), helpers }
         })
         .collect()
+}
+
+/// Puts the apps and what was read about them together.
+pub fn assemble(apps: Vec<Running>, readings: Vec<Reading>) -> Vec<Item> {
+    apps.into_iter()
+        .zip(readings)
+        .map(|(app, r)| Item { memory: r.memory, processes: r.processes, helpers: r.helpers, app })
+        .collect()
+}
+
+/// Runs [`measure`] on a low-priority queue (utility quality of service) and calls `done`
+/// with the result on that thread; `done` must hand it to the main thread itself. Nothing is
+/// kept between reads: no thread waits while the page is not in view.
+pub fn measure_in_background(roots: Vec<Root>, done: impl FnOnce(Vec<Reading>) + Send + 'static) {
+    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility));
+    queue.exec_async(move || {
+        // Test builds can make the read slow, to look at the "Updating..." sign.
+        #[cfg(feature = "test-hooks")]
+        if let Some(ms) = std::env::var("BLANKR_TEST_SLOW_READ_MS").ok().and_then(|v| v.parse().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        done(measure(&roots));
+    });
+}
+
+/// A whole read in one go, on the calling thread.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn snapshot() -> Vec<Item> {
+    let apps = running();
+    let readings = measure(&roots(&apps));
+    assemble(apps, readings)
+}
+
+/// Test builds: times each part of one read, `count` times, and writes a line per pass to
+/// `path` (milliseconds). Only reads, like the page does.
+#[cfg(feature = "test-hooks")]
+pub fn bench(path: &str, count: usize) {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+    let mut out = String::new();
+    for _ in 0..count {
+        let t = Instant::now();
+        let apps = running();
+        let t_running = t.elapsed();
+        let roots: Vec<Root> =
+            apps.iter().map(|a| Root { pid: a.pid as u32, key: a.pid.to_string(), bundle: a.bundle.clone() }).collect();
+        let t = Instant::now();
+        let mut procs = processes();
+        let t_procs = t.elapsed();
+        let t = Instant::now();
+        let owner = owners(&procs, &roots);
+        let mut owned = 0;
+        for (p, owner) in procs.iter_mut().zip(owner) {
+            if owner.is_some() {
+                p.memory = footprint(p.pid as i32);
+                owned += 1;
+            }
+        }
+        let t_memory = t.elapsed();
+        let t = Instant::now();
+        let items = snapshot();
+        let t_all = t.elapsed();
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let _ = writeln!(
+            out,
+            "apps {} procs {} owned {} items {} | running {:.1} processes {:.1} footprints {:.1} | whole snapshot {:.1} ms",
+            apps.len(),
+            procs.len(),
+            owned,
+            items.len(),
+            ms(t_running),
+            ms(t_procs),
+            ms(t_memory),
+            ms(t_all)
+        );
+    }
+    let _ = std::fs::write(path, out);
 }
 
 /// Ends a helper process, if it is still the same program from inside `bundle`.
@@ -157,6 +248,11 @@ pub struct Windows {
     pub status_item: bool,
     /// Fully transparent windows of normal size, which some apps keep for good.
     pub invisible: u32,
+    /// `normal` plus windows that are not on screen but that the window server keeps on a
+    /// desktop (minimised ones, and ones an app closed but holds on to).
+    pub present: u32,
+    /// Alerts and floating panels, on screen or on a desktop.
+    pub dialogs: u32,
 }
 
 fn number(dict: &NSDictionary<NSString, AnyObject>, key: &NSString) -> Option<f64> {
@@ -184,9 +280,46 @@ fn app_of(owner: i32, pids: &HashMap<i32, usize>, bundles: &[String]) -> Option<
     bundles.iter().position(|b| inside(&path, b))
 }
 
+/// Where the window server keeps one window.
+struct Desktops {
+    /// On a desktop, but not the one in view (nor, so, on screen).
+    elsewhere: bool,
+    /// On any desktop at all, the one in view included. A minimised window is, and so is one
+    /// an app closed but kept; a window it destroyed or ordered out for good is not.
+    any: bool,
+}
+
 type SpacesFn = unsafe extern "C" fn(i32, i32, *const c_void) -> *const c_void;
 type ConnectionFn = unsafe extern "C" fn() -> i32;
 type ActiveFn = unsafe extern "C" fn(i32) -> i64;
+
+type DisplaysFn = unsafe extern "C" fn(i32) -> *const c_void;
+
+/// The desktop each display shows now. With two displays there are two, and a window on
+/// either is in view; "the active desktop" alone is only the one of the display in front.
+fn in_view_everywhere(connection: i32) -> Option<Vec<i64>> {
+    // SAFETY: looks up one symbol by name; it is declared here as every user of it does.
+    let function = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGSCopyManagedDisplaySpaces".as_ptr()) };
+    if function.is_null() {
+        return None;
+    }
+    // SAFETY: the signature of that function; the result is a new CFArray (or null).
+    let displays = unsafe {
+        let function = std::mem::transmute::<*mut c_void, DisplaysFn>(function);
+        Retained::from_raw(function(connection) as *mut NSArray<NSDictionary<NSString, AnyObject>>)?
+    };
+    let (current, id) = (ns("Current Space"), ns("id64"));
+    let spaces: Vec<i64> = displays
+        .iter()
+        .filter_map(|display| {
+            let space = display.objectForKey(&current)?;
+            let space = space.downcast_ref::<NSDictionary>()?;
+            let space: &NSDictionary<NSString, AnyObject> = unsafe { &*(space as *const NSDictionary).cast() };
+            Some(space.objectForKey(&id)?.downcast_ref::<NSNumber>()?.longLongValue())
+        })
+        .collect();
+    (!spaces.is_empty()).then_some(spaces)
+}
 
 /// The window server's own question "which desktops is this window on?", looked up by name
 /// when needed. It is not in the public headers, but every window manager on the Mac relies
@@ -196,7 +329,7 @@ type ActiveFn = unsafe extern "C" fn(i32) -> i64;
 /// also what a hidden or minimised window looks like, and those Accessibility covers.
 /// Without these functions (a future macOS) every window that is not on screen is assumed to
 /// be a real one on another desktop, which only ever makes the watcher more careful.
-fn on_another_desktop() -> Option<impl Fn(i64) -> bool> {
+fn desktops_of() -> Option<impl Fn(i64) -> Desktops> {
     // SAFETY: looks up three symbols by name; a missing one gives null.
     let (spaces, connection, active) = unsafe {
         (
@@ -221,19 +354,20 @@ fn on_another_desktop() -> Option<impl Fn(i64) -> bool> {
         let c = connection();
         (c, active(c))
     };
-    Some(move |number: i64| {
+    let in_view = in_view_everywhere(connection).unwrap_or_else(|| vec![in_view]);
+    Some(move |number: i64| -> Desktops {
         let list = NSArray::from_retained_slice(&[NSNumber::new_i64(number)]);
         // SAFETY: "all desktops" is mask 7; the list is a CFArray of one number. The result
         // is a new CFArray of numbers, which `Retained` releases.
         unsafe {
             let found = spaces(connection, 7, Retained::as_ptr(&list).cast());
             if found.is_null() {
-                return true;
+                return Desktops { elsewhere: true, any: true };
             }
             let found: Retained<NSArray<AnyObject>> = Retained::from_raw(found as *mut NSArray<AnyObject>).unwrap();
             let ids: Vec<i64> =
                 found.iter().filter_map(|v| v.downcast_ref::<NSNumber>().map(NSNumber::longLongValue)).collect();
-            !ids.is_empty() && !ids.contains(&in_view)
+            Desktops { elsewhere: !ids.is_empty() && !ids.iter().any(|id| in_view.contains(id)), any: !ids.is_empty() }
         }
     })
 }
@@ -251,7 +385,7 @@ pub fn windows(apps: &[Running]) -> HashMap<i32, Windows> {
         (ns("kCGWindowOwnerPID"), ns("kCGWindowLayer"), ns("kCGWindowAlpha"), ns("kCGWindowBounds"));
     let (width, height) = (ns("Width"), ns("Height"));
     let (number_key, on_screen) = (ns("kCGWindowNumber"), ns("kCGWindowIsOnscreen"));
-    let lives = on_another_desktop();
+    let desktops = desktops_of();
     let pids: HashMap<i32, usize> = apps.iter().enumerate().map(|(i, a)| (a.pid, i)).collect();
     let bundles: Vec<String> = apps.iter().map(|a| a.bundle.clone()).collect();
     for window in list.iter() {
@@ -270,17 +404,25 @@ pub fn windows(apps: &[Running]) -> HashMap<i32, Windows> {
         if alpha <= 0.0 && size.is_some_and(|(w, h)| is_window(layer as i64, 1.0, w, h)) {
             entry.invisible += 1;
         }
-        if size.is_some_and(|(w, h)| is_window(layer as i64, alpha, w, h)) {
+        let counted = size.is_some_and(|(w, h)| is_window(layer as i64, alpha, w, h));
+        let dialog = size.is_some_and(|(w, h)| is_dialog(layer as i64, alpha, w, h));
+        if counted || dialog {
             let shown = window
                 .objectForKey(&on_screen)
                 .is_some_and(|v| v.downcast_ref::<NSNumber>().is_some_and(NSNumber::boolValue));
-            let real = shown
-                || match (&lives, number(&window, &number_key)) {
-                    (Some(lives), Some(number)) => lives(number as i64),
-                    _ => true,
-                };
-            if real {
-                entry.normal += 1;
+            let placed = match (&desktops, number(&window, &number_key)) {
+                (Some(desktops), Some(number)) => desktops(number as i64),
+                _ => Desktops { elsewhere: true, any: true },
+            };
+            if counted {
+                if shown || placed.elsewhere {
+                    entry.normal += 1;
+                }
+                if shown || placed.any {
+                    entry.present += 1;
+                }
+            } else if shown || placed.any {
+                entry.dialogs += 1;
             }
         }
     }

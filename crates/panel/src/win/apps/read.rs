@@ -22,6 +22,8 @@ use blankr_ui::win::windows::Win32::UI::WindowsAndMessaging::{
 };
 use blankr_ui::win::windows::core::{BOOL, PWSTR};
 
+use crate::win::permissions::{Blocked, access_denied};
+
 /// A window smaller than this either way is a helper, not something to look at.
 const SMALLEST: i32 = 32;
 
@@ -188,25 +190,34 @@ pub fn snapshot() -> Vec<App> {
 }
 
 /// A normal quit: asks each window to close, so the app can ask about unsaved work.
-pub fn quit(app: &App) {
+/// Fails if Windows refused every window, which is what an app run as administrator does.
+pub fn quit(app: &App) -> Result<(), Blocked> {
+    let mut refused = 0;
     for &hwnd in &app.windows {
         // SAFETY: posting a message to a window that may be gone, which is harmless.
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let posted = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        if posted.is_err_and(|error| access_denied(&error)) {
+            refused += 1;
         }
     }
+    if refused > 0 && refused == app.windows.len() { Err(Blocked::QuitRefused) } else { Ok(()) }
 }
 
-/// Ends every process of the app at once.
-pub fn force_quit(app: &App) {
+/// Ends every process of the app at once. Fails if Windows allowed none of them to be ended.
+pub fn force_quit(app: &App) -> Result<(), Blocked> {
     let own = std::process::id();
+    let (mut tried, mut ended) = (0, 0);
     for &pid in app.pids.iter().filter(|&&pid| pid != own) {
+        tried += 1;
         if let Some(process) = open(pid, PROCESS_TERMINATE) {
             // SAFETY: a handle opened above, closed right after.
             unsafe {
-                let _ = TerminateProcess(process, 1);
+                if TerminateProcess(process, 1).is_ok() {
+                    ended += 1;
+                }
                 let _ = CloseHandle(process);
             }
         }
     }
+    if tried > 0 && ended == 0 { Err(Blocked::QuitRefused) } else { Ok(()) }
 }

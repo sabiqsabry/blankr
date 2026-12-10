@@ -37,7 +37,9 @@ use blankr_core::theme::{
     ACCENT, DANGER, GOOD, IDLE_TAB, Pair, Rgba, SECONDARY_TEXT, SEPARATOR, TERTIARY_TEXT, TEXT, WARNING, rgb,
 };
 use blankr_ui::win::windows::Win32::Foundation::{HWND, RECT};
-use blankr_ui::win::{Align, Button, Font, Surface, every, icon_font, ink, invalidate, stop_timer, text_width, themed};
+use blankr_ui::win::{
+    Align, Button, Font, Surface, every, icon_font, ink, invalidate, stop_timer, text_width, themed, tooltip,
+};
 use native::{ComGuard, Program, Recycler};
 
 use super::app::App;
@@ -50,6 +52,10 @@ const LISTED: usize = 80;
 /// Where cards start, and how far their contents sit inside them.
 const X0: f64 = 10.0;
 const PAD: f64 = 12.0;
+/// Items an opened category shows before "Show all".
+const FIRST_ITEMS: usize = 6;
+/// What the administrator buttons are called, and say when the pointer rests on them.
+const ADMIN_LABEL: &str = "Remove as administrator";
 /// How long to wait for a program's uninstaller, at most.
 const UNINSTALL_SECONDS: u32 = 30 * 60;
 
@@ -170,8 +176,10 @@ struct State {
     scan: Scan,
     /// What could not be removed and is still there, for "Try again" (kept for the visit).
     pending: Pending,
-    /// Which categories show their items.
+    /// Which categories show their items (one at a time).
     expanded: HashSet<Category>,
+    /// Which open categories list all their items, not only the first few.
+    more: HashSet<Category>,
     /// The administrator step is waiting for the user to answer Windows' prompt.
     waiting: bool,
     /// What the cleanup so far moved, for the result after the administrator step.
@@ -215,6 +223,7 @@ impl CleanerView {
                 scan: Scan::default(),
                 pending: Pending::default(),
                 expanded: HashSet::new(),
+                more: HashSet::new(),
                 waiting: false,
                 carried: Counts::default(),
                 generation: 0,
@@ -460,6 +469,7 @@ fn start_scan() {
         let mut s = s.borrow_mut();
         s.clutter = ClutterState::Scanning(None);
         s.expanded.clear();
+        s.more.clear();
         s.carried = Counts::default();
     }
     spawn(move |sender, generation, cancel| {
@@ -516,10 +526,14 @@ fn start_removal(requests: Vec<Request>) {
 /// "Remove as administrator": the items that failed for want of administrator rights, in one
 /// request. Windows shows its own prompt; nothing here sees a credential. Closing the prompt
 /// changes nothing and is never asked again by itself.
-fn remove_as_administrator() {
-    act(|| {
+fn remove_as_administrator(only: Option<HashSet<std::path::PathBuf>>) {
+    act(move || {
         let Some(state) = shared() else { return };
         let (mut asked, _) = winelevate::needing_admin(state.borrow().pending.failures());
+        // One category's items, when its own button was pressed.
+        if let Some(only) = &only {
+            asked.retain(|f| only.contains(&f.path));
+        }
         asked.truncate(MAX_ITEMS);
         if asked.is_empty() {
             return;
@@ -699,11 +713,33 @@ fn toggle_expanded(category: Category) {
     act(move || {
         if let Some(state) = shared() {
             let mut s = state.borrow_mut();
-            if !s.expanded.remove(&category) {
+            if s.expanded.remove(&category) {
+                s.more.remove(&category);
+            } else {
+                // One category open at a time: opening one closes the last.
+                s.expanded.clear();
+                s.more.clear();
                 s.expanded.insert(category);
             }
         }
     });
+}
+
+fn toggle_more(category: Category) {
+    act(move || {
+        if let Some(state) = shared() {
+            let mut s = state.borrow_mut();
+            if !s.more.remove(&category) {
+                s.more.insert(category);
+            }
+        }
+    });
+}
+
+/// The items that failed for want of administrator rights and that the administrator step
+/// may try.
+fn admin_paths(state: &State) -> HashSet<std::path::PathBuf> {
+    winelevate::needing_admin(state.pending.failures()).0.into_iter().map(|f| f.path).collect()
 }
 
 fn back_from_confirm(apps: bool) {
@@ -884,6 +920,108 @@ fn hero(c: &mut Column, title: &str, size: f64, detail: &str, busy: bool, acts: 
     c.y += 8.0;
 }
 
+/// A button's width, as `buttons` and `primary_button` make it.
+fn act_width(c: &Column, item: &Act) -> f64 {
+    if item.primary {
+        text_width(&item.label, &Font::semibold(12.0 * c.scale)) / c.scale + 28.0
+    } else {
+        text_width(&item.label, &Font::ui(12.0 * c.scale)) / c.scale + 22.0
+    }
+}
+
+/// The small amber button that removes what needs administrator permission: a lock on a
+/// soft tile, with the number of items on a badge. It is named and has a tooltip.
+fn shield_button(c: &mut Column, count: usize, x: f64, y: f64, action: Rc<dyn Fn()>) -> f64 {
+    let scale = c.scale;
+    let number = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    let name = format!("{ADMIN_LABEL}, {}", items_text(count));
+    let button = Button::new(c.view.hwnd, &name, move |canvas, state| {
+        backdrop(canvas, card_wash());
+        let px = |v: f64| (v * scale).round() as i32;
+        let tile = RECT { left: 0, top: px(2.0), right: px(30.0), bottom: canvas.height };
+        let strength = if state.pressed {
+            0.30
+        } else if state.hover {
+            0.22
+        } else {
+            0.14
+        };
+        canvas.round(tile, 6.0 * scale, Rgba { a: strength, ..themed(WARNING) });
+        canvas.text("\u{E72E}", tile, &icon_font(13.0 * scale), themed(WARNING), Align::Center);
+        let badge = RECT { left: px(30.0) - px(14.0), top: 0, right: px(30.0) + px(2.0), bottom: px(13.0) };
+        canvas.round(badge, 6.5 * scale, themed(WARNING));
+        canvas.text(&number, badge, &Font::semibold(8.5 * scale), rgb(0xFFFFFF), Align::Center);
+        if state.focused {
+            canvas.outline(tile, 6.0 * scale, themed(TEXT), scale.max(1.0));
+        }
+    })
+    .on_click(move || action());
+    tooltip(button.hwnd, ADMIN_LABEL);
+    c.place(button.hwnd, x, y, 32.0, 28.0);
+    32.0
+}
+
+/// What the Clutter page's top card shows.
+struct Top<'a> {
+    /// A size or a few words, big.
+    title: &'a str,
+    /// One short line under it.
+    caption: &'a str,
+    busy: bool,
+    /// From left to right; the one that is `primary` is last.
+    acts: Vec<Act>,
+    /// The administrator button, with the number of items it will remove.
+    shield: Option<(usize, Rc<dyn Fn()>)>,
+}
+
+/// The Clutter page's top card, compact: the title and one line at the left, the buttons at
+/// the right on the same rows (Scan or Clean, the lock for what needs administrator
+/// permission, and Scan again or Stop), and a bar only while something is going on.
+fn clutter_top(c: &mut Column, top_card: Top) {
+    let Top { title, caption, busy, acts, mut shield } = top_card;
+    let width = c.width() - 2.0 * X0;
+    let top = c.y;
+    let row = top + PAD + 2.0;
+    let mut right = X0 + width - PAD;
+    c.y = row;
+    if !acts.iter().any(|a| a.primary)
+        && let Some((count, run)) = shield.take()
+    {
+        right -= shield_button(c, count, right - 32.0, row - 1.0, run) + 8.0;
+    }
+    for item in acts.iter().rev() {
+        let at = right - act_width(c, item);
+        let run = item.run.clone();
+        if item.primary {
+            primary_button(c, &item.label, at, move || run());
+        } else {
+            c.button(&item.label, at, card_wash, move || run());
+        }
+        right = at - 8.0;
+        if item.primary
+            && let Some((count, run)) = shield.take()
+        {
+            right -= shield_button(c, count, right - 32.0, row - 1.0, run) + 8.0;
+        }
+    }
+    let room = (right + 8.0 - (X0 + PAD) - 8.0).max(80.0);
+    c.y = top + PAD;
+    let (_, height) = c.text_at(title, X0 + PAD, c.y, room, on_card(22.0, themed(TEXT)).semibold());
+    c.y += height + 1.0;
+    if !caption.is_empty() {
+        let (_, height) = c.text_at(caption, X0 + PAD, c.y, room, on_card(11.5, themed(SECONDARY_TEXT)));
+        c.y += height;
+    }
+    if busy {
+        c.y += 8.0;
+        busy_bar(c, X0 + PAD, width - 2.0 * PAD);
+        c.y += 4.0;
+    }
+    c.y += PAD;
+    c.card(X0, top, width);
+    c.y += 6.0;
+}
+
 /// A round badge with one symbol.
 fn badge(c: &mut Column, glyph: &'static str, tint: Pair, x: f64, y: f64) {
     let scale = c.scale;
@@ -902,10 +1040,27 @@ fn badge(c: &mut Column, glyph: &'static str, tint: Pair, x: f64, y: f64) {
 
 /// A result: a badge in a colour that says how it went, a title, lines, and maybe a button.
 fn status_card(c: &mut Column, glyph: &'static str, tint: Pair, title: &str, lines: &[String], acts: Vec<Act>) {
+    status_card_with(c, glyph, tint, title, lines, acts, None);
+}
+
+/// The same, with the administrator button at the top right of the card.
+fn status_card_with(
+    c: &mut Column,
+    glyph: &'static str,
+    tint: Pair,
+    title: &str,
+    lines: &[String],
+    acts: Vec<Act>,
+    shield: Option<(usize, Rc<dyn Fn()>)>,
+) {
     let width = c.width() - 2.0 * X0;
     let top = c.y;
     badge(c, glyph, tint, X0 + PAD, top + PAD);
-    let (x, text_width) = (X0 + PAD + 40.0, width - 2.0 * PAD - 40.0);
+    let reserved = if shield.is_some() { 40.0 } else { 0.0 };
+    let (x, text_width) = (X0 + PAD + 40.0, width - 2.0 * PAD - 40.0 - reserved);
+    if let Some((count, run)) = shield {
+        shield_button(c, count, X0 + width - PAD - 32.0, top + PAD + 1.0, run);
+    }
     c.y = top + PAD + 6.0;
     let (_, height) = c.text_at(title, x, c.y, text_width, on_card(13.0, themed(TEXT)).semibold());
     c.y += height + 3.0;
@@ -1109,33 +1264,40 @@ fn review_page(c: &mut Column, state: &State, review: &Review) {
             c.button("Cancel", MARGIN - 8.0, plain, || back_from_confirm(true));
             c.y += 30.0;
         }
-        Step::Report(report) => report_view(c, state, report, act_button("Done", false, leave_review)),
+        Step::Report(report) => report_view(c, state, report, Some(act_button("Done", false, leave_review))),
     }
 }
 
 fn clutter_page(c: &mut Column, state: &State) {
     match &state.clutter {
         ClutterState::Idle => {
-            hero(
+            clutter_top(
                 c,
-                "Free up disk space",
-                16.0,
-                "Looks for temporary files, crash reports and what is in the Recycle Bin. Nothing changes until you press Clean and confirm.",
-                false,
-                vec![act_button("Scan", true, || act(start_scan))],
+                Top {
+                    title: "Clean up",
+                    caption: "Temporary files, crash dumps, the Recycle Bin",
+                    busy: false,
+                    acts: vec![act_button("Scan", true, || act(start_scan))],
+                    shield: None,
+                },
             );
-            note(
-                c,
-                "This frees disk space only. It does not make your PC faster. Browser caches are left alone.",
-                small(),
-            );
+            note(c, "Frees disk space only. Browser caches are left alone.", small());
         }
         ClutterState::Scanning(category) => {
             let text = match category {
-                Some(category) => format!("Reading {}. Nothing is changed.", category_title(*category).to_lowercase()),
-                None => "Starting\u{2026} Nothing is changed.".to_owned(),
+                Some(category) => format!("Reading {}\u{2026}", category_title(*category).to_lowercase()),
+                None => "Starting\u{2026}".to_owned(),
             };
-            hero(c, "Scanning\u{2026}", 22.0, &text, true, vec![act_button("Stop", false, stop_job)]);
+            clutter_top(
+                c,
+                Top {
+                    title: "Scanning",
+                    caption: &text,
+                    busy: true,
+                    acts: vec![act_button("Stop", false, stop_job)],
+                    shield: None,
+                },
+            );
         }
         ClutterState::Results => results(c, state),
         ClutterState::Confirm(title, text) => {
@@ -1153,11 +1315,55 @@ fn clutter_page(c: &mut Column, state: &State) {
                 ],
             );
         }
-        ClutterState::Removing => working(c, state, "Cleaning\u{2026}"),
+        ClutterState::Removing => {
+            let caption = if state.waiting {
+                "Waiting for Windows to ask for your permission\u{2026}"
+            } else {
+                "Moving items to the Recycle Bin\u{2026}"
+            };
+            clutter_top(c, Top { title: "Cleaning", caption, busy: true, acts: Vec::new(), shield: None });
+        }
         ClutterState::Report(report) => {
-            report_view(c, state, report, act_button("Scan again", false, || act(start_scan)))
+            let Counts { moved, deleted } = report.counts;
+            let removed = moved.0 + deleted.0;
+            let left = report.remaining().len();
+            let caption = if report.summary.is_none() {
+                report.messages.first().cloned().unwrap_or_default()
+            } else if left == 0 {
+                format!("{} removed", items_text(removed))
+            } else {
+                format!("{removed} removed \u{b7} {left} left")
+            };
+            let mut acts = Vec::new();
+            if !retry_requests(state).is_empty() {
+                acts.push(act_button("Try again", false, retry_failed));
+            }
+            acts.push(act_button("Scan again", true, || act(start_scan)));
+            clutter_top(
+                c,
+                Top {
+                    title: &format_size(moved.1 + deleted.1),
+                    caption: &caption,
+                    busy: false,
+                    acts,
+                    shield: shield_for(state, None),
+                },
+            );
+            report_view(c, state, report, None);
         }
     }
+}
+
+/// The administrator button, with how many items it will remove, when there are any (in one
+/// category, or everywhere).
+fn shield_for(state: &State, only: Option<HashSet<std::path::PathBuf>>) -> Option<(usize, Rc<dyn Fn()>)> {
+    let waiting = admin_paths(state);
+    let count = match &only {
+        Some(only) => only.intersection(&waiting).count(),
+        None => waiting.len().min(MAX_ITEMS),
+    };
+    let run: Rc<dyn Fn()> = Rc::new(move || remove_as_administrator(only.clone()));
+    (count > 0).then_some((count, run))
 }
 
 // Results
@@ -1187,21 +1393,19 @@ fn results(c: &mut Column, state: &State) {
     let selected = totals.to_trash_bytes + totals.delete_bytes;
     let count = totals.to_trash_count + totals.delete_count;
     let found = state.scan.found_bytes();
-    let detail = if count == 0 {
-        format!("Nothing is ticked. About {} found in all.", format_size(found))
+    let caption = if count == 0 {
+        format!("Nothing ticked \u{b7} {} found", format_size(found))
     } else {
-        format!(
-            "{} selected, about {} found in all. Nothing is removed until you press Clean and confirm.",
-            items_text(count),
-            format_size(found)
-        )
+        format!("{} \u{b7} of {} found", items_text(count), format_size(found))
     };
-    let mut acts = Vec::new();
+    let mut acts = vec![act_button("Scan again", false, || act(start_scan))];
     if count > 0 {
         acts.push(act_button("Clean", true, ask_to_clean));
     }
-    acts.push(act_button("Scan again", false, || act(start_scan)));
-    hero(c, &format_size(selected), 24.0, &detail, false, acts);
+    clutter_top(
+        c,
+        Top { title: &format_size(selected), caption: &caption, busy: false, acts, shield: shield_for(state, None) },
+    );
     let mut any = false;
     for (index, result) in state.scan.categories.iter().enumerate() {
         if !result.items.is_empty() {
@@ -1264,15 +1468,23 @@ struct Header {
     title: String,
     detail: String,
     size: String,
+    /// What the category is, shown when the pointer rests on the row.
+    tip: String,
     /// This category's share of everything found, 0 to 1.
     share: f64,
     open: bool,
 }
 
-/// The clickable top of a category card: symbol, name, count, size, share of the total and
-/// the arrow. Pressing it shows or hides the items.
+/// The height of a category's row, and of an item inside it.
+const HEAD: f64 = 40.0;
+const ROW: f64 = 22.0;
+
+/// The clickable top of a category card, on one compact row: symbol, name, count, a bar for
+/// the share of everything found, size and the arrow. Pressing it shows or hides the items.
+/// Columns are measured from the right edge, so every row lines up.
 fn category_header(c: &mut Column, head: Header, x: f64, width: f64, action: impl Fn() + 'static) {
     let scale = c.scale;
+    let tip = head.tip.clone();
     let name = format!("{}, {}, {}", head.title, head.detail, if head.open { "showing items" } else { "items hidden" });
     let button = Button::new(c.view.hwnd, &name, move |canvas, state| {
         backdrop(canvas, card_wash());
@@ -1282,25 +1494,26 @@ fn category_header(c: &mut Column, head: Header, x: f64, width: f64, action: imp
             let strength = if state.pressed { 0.10 } else { 0.05 };
             canvas.round(canvas.bounds(), 8.0 * scale, Rgba { a: strength, ..themed(TEXT) });
         }
-        let badge = RECT { left: px(2.0), top: px(9.0), right: px(32.0), bottom: px(39.0) };
-        canvas.round(badge, 8.0 * scale, Rgba { a: 0.14, ..themed(ACCENT) });
-        canvas.text(head.glyph, badge, &icon_font(14.0 * scale), themed(ACCENT), Align::Center);
-        let left = px(42.0);
-        let title = RECT { left, top: px(6.0), right: w - px(96.0), bottom: px(26.0) };
+        let badge = RECT { left: px(2.0), top: px(7.0), right: px(28.0), bottom: px(33.0) };
+        canvas.round(badge, 7.0 * scale, Rgba { a: 0.14, ..themed(ACCENT) });
+        canvas.text(head.glyph, badge, &icon_font(13.0 * scale), themed(ACCENT), Align::Center);
+        let left = px(38.0);
+        let title = RECT { left, top: px(3.0), right: w - px(104.0), bottom: px(22.0) };
         canvas.text(&head.title, title, &Font::semibold(12.5 * scale), themed(TEXT), Align::Left);
-        let size = RECT { left: w - px(96.0), top: px(6.0), right: w - px(26.0), bottom: px(26.0) };
-        canvas.text(&head.size, size, &Font::semibold(12.0 * scale), themed(TEXT), Align::Right);
-        let detail = RECT { left, top: px(25.0), right: w - px(26.0), bottom: px(41.0) };
+        let detail = RECT { left, top: px(22.0), right: left + px(64.0), bottom: px(38.0) };
         canvas.text(&head.detail, detail, &Font::ui(11.0 * scale), ink(themed(SECONDARY_TEXT)), Align::Left);
-        // The share of everything found.
-        let track = RECT { left, top: px(45.0), right: w - px(12.0), bottom: px(48.0) };
-        canvas.round(track, 1.5 * scale, Rgba { a: 0.10, ..themed(TEXT) });
-        if head.share > 0.0 {
+        // The size, right-aligned in its own column.
+        let size = RECT { left: w - px(112.0), top: px(10.0), right: w - px(58.0), bottom: px(30.0) };
+        canvas.text(&head.size, size, &Font::semibold(12.0 * scale), themed(TEXT), Align::Right);
+        // The share of everything found: every bar starts and ends in the same place.
+        let track = RECT { left: left + px(70.0), top: px(27.0), right: w - px(118.0), bottom: px(31.0) };
+        canvas.round(track, 2.0 * scale, Rgba { a: 0.10, ..themed(TEXT) });
+        if head.share > 0.0 && track.right > track.left {
             let full = f64::from(track.right - track.left);
-            let length = (full * head.share.min(1.0)).round().max(f64::from(px(3.0))) as i32;
-            canvas.round(RECT { right: track.left + length, ..track }, 1.5 * scale, themed(ACCENT));
+            let length = (full * head.share.min(1.0)).round().max(f64::from(px(4.0))) as i32;
+            canvas.round(RECT { right: track.left + length, ..track }, 2.0 * scale, themed(ACCENT));
         }
-        let arrow = RECT { left: w - px(26.0), top: px(6.0), right: w - px(8.0), bottom: px(26.0) };
+        let arrow = RECT { left: w - px(24.0), top: px(10.0), right: w - px(6.0), bottom: px(30.0) };
         let glyph = if head.open { "\u{E70E}" } else { "\u{E70D}" };
         canvas.text(glyph, arrow, &icon_font(9.0 * scale), ink(themed(TERTIARY_TEXT)), Align::Center);
         if head.open {
@@ -1311,7 +1524,8 @@ fn category_header(c: &mut Column, head: Header, x: f64, width: f64, action: imp
         }
     })
     .on_click(action);
-    c.place(button.hwnd, x, c.y, width, 54.0);
+    tooltip(button.hwnd, &tip);
+    c.place(button.hwnd, x, c.y, width, HEAD);
 }
 
 fn category_card(c: &mut Column, state: &State, index: usize, result: &CategoryResult, found: u64) {
@@ -1331,35 +1545,78 @@ fn category_card(c: &mut Column, state: &State, index: usize, result: &CategoryR
     let head = Header {
         glyph: category_glyph(category),
         title: category_title(category).to_owned(),
-        detail: format!("{} \u{b7} {} ticked", items_text(result.items.len()), ticked),
+        detail: items_text(result.items.len()),
         size: format_size(result.total()),
+        tip: category_blurb(category).to_owned(),
         share: if found == 0 { 0.0 } else { result.total() as f64 / found as f64 },
         open,
     };
-    tick_box(c, &head.title, tick, X0 + 8.0, top + 15.0, move || toggle_category(index, tick != 2));
-    category_header(c, head, X0 + 34.0, width - 34.0, move || toggle_expanded(category));
-    c.y = top + 56.0;
+    tick_box(c, &head.title, tick, X0 + 6.0, top + 8.0, move || toggle_category(index, tick != 2));
+    category_header(c, head, X0 + 32.0, width - 32.0, move || toggle_expanded(category));
+    // Items that failed for want of administrator rights: a lock on this row removes them.
+    let here: HashSet<std::path::PathBuf> = {
+        let waiting = admin_paths(state);
+        result.items.iter().map(|i| i.path.clone()).filter(|p| waiting.contains(p)).collect()
+    };
+    if let Some((count, run)) = shield_for(state, Some(here)) {
+        shield_button(c, count, X0 + width - 62.0, top + 6.0, run);
+    }
+    c.y = top + HEAD + 2.0;
     if open {
         let (x, inner) = (X0 + 42.0, width - 54.0);
-        let (_, height) =
-            c.text_at(category_blurb(category), x, c.y + 2.0, inner, on_card(11.0, themed(SECONDARY_TEXT)));
-        c.y += height + 8.0;
-        for (at, item) in result.items.iter().take(LISTED).enumerate() {
-            let title = format!("{}  \u{b7}  {}", item.name, format_size(item.size));
-            let tick = Tick { title: &title, on: item.selected, size: 11.5, wash: card_wash };
-            c.checkbox(tick, x, inner, move |on| toggle_item(index, at, on));
-            c.y += 23.0;
+        let all = state.more.contains(&category);
+        let listed = if all { LISTED } else { FIRST_ITEMS };
+        let waiting = admin_paths(state);
+        for (at, item) in result.items.iter().take(listed).enumerate() {
+            let size = format_size(item.size);
+            let tick = Tick { title: &item.name, on: item.selected, size: 11.5, wash: card_wash };
+            c.checkbox(tick, x, inner - 70.0, move |on| toggle_item(index, at, on));
+            // The size, right-aligned (digits are all one width), and a lock if it needs
+            // administrator permission.
+            let (right, row, scale) = (X0 + width - PAD, c.y, c.scale);
+            let size_width = text_width(&size, &Font::ui(11.5 * scale)) / scale;
+            c.text_at(
+                &size,
+                right - size_width - 2.0,
+                row + 2.0,
+                size_width + 4.0,
+                on_card(11.5, themed(SECONDARY_TEXT)),
+            );
+            if waiting.contains(&item.path) {
+                let mark = Surface::new(
+                    c.view.hwnd,
+                    move |canvas| {
+                        backdrop(canvas, card_wash());
+                        canvas.text(
+                            "\u{E72E}",
+                            canvas.bounds(),
+                            &icon_font(10.0 * scale),
+                            themed(WARNING),
+                            Align::Center,
+                        );
+                    },
+                    |_, _, _, _| None,
+                );
+                c.place(mark.hwnd, right - 84.0, row + 2.0, 16.0, 18.0);
+            }
+            c.y += ROW;
         }
-        if result.items.len() > LISTED {
+        if result.items.len() > FIRST_ITEMS {
+            let label =
+                if all { "Show fewer".to_owned() } else { format!("Show all {}", result.items.len().min(LISTED)) };
+            c.button(&label, x - 8.0, card_wash, move || toggle_more(category));
+            c.y += 28.0;
+        }
+        if all && result.items.len() > LISTED {
             let rest = result.items.len() - LISTED;
             let text = format!("{rest} smaller items are not listed and are left alone.");
             let (_, height) = c.text_at(&text, x, c.y, inner, on_card(11.0, themed(SECONDARY_TEXT)));
             c.y += height + 4.0;
         }
-        c.y += 6.0;
+        c.y += 4.0;
     }
     c.card(X0, top, width);
-    c.y += 8.0;
+    c.y += 6.0;
 }
 
 /// What was wrong with an item, in a sentence. Windows' "access denied" is explained here
@@ -1369,16 +1626,20 @@ fn reason_line(reason: &Reason) -> String {
 }
 
 /// How the cleanup went: moved (green), needs permission (amber, with the administrator
-/// button), could not be removed (red, with the reason for each).
-fn report_view(c: &mut Column, state: &State, report: &Report, finish: Act) {
+/// button), could not be removed (red, with the reason for each). With no `finish` button
+/// (the Clutter page) it is the short form: the top card has the buttons and the numbers.
+fn report_view(c: &mut Column, state: &State, report: &Report, finish: Option<Act>) {
+    let compact = finish.is_none();
     let wide = c.width() - 2.0 * MARGIN;
-    for message in &report.messages {
-        note(c, message, body());
-    }
-    if let Some(summary) = &report.summary {
-        let (_, height) =
-            c.text_at(&summary.headline, MARGIN, c.y, wide, Style::new(13.0, themed(TEXT), plain()).semibold());
-        c.y += height + 10.0;
+    if !compact {
+        for message in &report.messages {
+            note(c, message, body());
+        }
+        if let Some(summary) = &report.summary {
+            let (_, height) =
+                c.text_at(&summary.headline, MARGIN, c.y, wide, Style::new(13.0, themed(TEXT), plain()).semibold());
+            c.y += height + 10.0;
+        }
     }
     let Counts { moved, deleted } = report.counts;
     if moved.0 > 0 || deleted.0 > 0 {
@@ -1393,7 +1654,7 @@ fn report_view(c: &mut Column, state: &State, report: &Report, finish: Act) {
         }
         if moved.0 > 0 && report.other_account {
             lines.push("They are in the Recycle Bin of the administrator account you used.".to_owned());
-        } else if moved.0 > 0 {
+        } else if moved.0 > 0 && !compact {
             lines.push("You can put them back from the Recycle Bin.".to_owned());
         }
         status_card(c, "\u{E73E}", GOOD, title, &lines, Vec::new());
@@ -1417,22 +1678,28 @@ fn report_view(c: &mut Column, state: &State, report: &Report, finish: Act) {
             lines.push("You closed the Windows prompt, so nothing was changed.".to_owned());
         }
         list(&mut lines, &needs, false);
-        lines.push(format!(
-            "Windows asks you to approve this itself. {} never sees your password or PIN.",
-            blankr_ui::product().name
-        ));
         let title = if needs.len() == 1 {
             "1 item needs permission".to_owned()
         } else {
             format!("{} items need permission", needs.len())
         };
-        let acts = vec![act_button("Remove as administrator", true, remove_as_administrator)];
-        status_card(c, "\u{E72E}", WARNING, &title, &lines, acts);
+        if compact {
+            // The lock at the card's corner does it; Windows asks for the approval itself.
+            let shield = shield_for(state, None);
+            status_card_with(c, "\u{E72E}", WARNING, &title, &lines, Vec::new(), shield);
+        } else {
+            lines.push(format!(
+                "Windows asks you to approve this itself. {} never sees your password or PIN.",
+                blankr_ui::product().name
+            ));
+            let acts = vec![act_button(ADMIN_LABEL, true, || remove_as_administrator(None))];
+            status_card(c, "\u{E72E}", WARNING, &title, &lines, acts);
+        }
     }
     if !other.is_empty() {
         let mut lines = Vec::new();
         list(&mut lines, &other, true);
-        let acts = if retry_requests(state).is_empty() {
+        let acts = if retry_requests(state).is_empty() || compact {
             Vec::new()
         } else {
             vec![act_button("Try again", false, retry_failed)]
@@ -1442,6 +1709,8 @@ fn report_view(c: &mut Column, state: &State, report: &Report, finish: Act) {
     if report.stopped {
         note(c, "Stopped before everything was done.", small());
     }
-    c.y += 2.0;
-    buttons(c, MARGIN - 8.0, vec![finish]);
+    if let Some(finish) = finish {
+        c.y += 2.0;
+        buttons(c, MARGIN - 8.0, vec![finish]);
+    }
 }

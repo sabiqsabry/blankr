@@ -25,13 +25,14 @@ use blankr_ui::win::windows::Win32::Foundation::{HWND, RECT};
 use blankr_ui::win::windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use blankr_ui::win::windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use blankr_ui::win::windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, HICON, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    DestroyIcon, HICON, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW,
 };
 use blankr_ui::win::windows::core::HSTRING;
 use blankr_ui::win::{Align, Button, MenuItem, after, every, popup_menu, stop_timer, themed, tooltip, window_rect};
 
 use super::app::App;
 use super::page::{Column, Dropdown, ScrollPage, Style, backdrop, plain, symbol_button, text};
+use super::permissions::Blocked;
 
 const MARGIN: f64 = 12.0;
 const ROW: f64 = 40.0;
@@ -198,8 +199,24 @@ impl State {
     }
 
     fn quit(self: &Rc<Self>, key: &str) {
-        if self.find(key, read::quit).is_some() {
-            self.soon();
+        match self.find(key, read::quit) {
+            Some(Ok(())) => self.soon(),
+            Some(Err(blocked)) => self.explain(blocked),
+            None => {}
+        }
+    }
+
+    /// Says why Windows would not do it.
+    fn explain(&self, blocked: Blocked) {
+        let owner = self.page.view.hwnd;
+        // SAFETY: a plain message box.
+        unsafe {
+            let _ = MessageBoxW(
+                Some(owner),
+                &HSTRING::from(blocked.why()),
+                &HSTRING::from("Not allowed"),
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
     }
 
@@ -219,8 +236,12 @@ impl State {
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             )
         };
-        if answer == IDYES && self.find(key, read::force_quit).is_some() {
-            self.soon();
+        if answer == IDYES {
+            match self.find(key, read::force_quit) {
+                Some(Ok(())) => self.soon(),
+                Some(Err(blocked)) => self.explain(blocked),
+                None => {}
+            }
         }
     }
 

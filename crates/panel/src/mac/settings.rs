@@ -1,7 +1,8 @@
 //! The settings page of the panel.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
+use blankr_core::permissions::{Help, Status};
 use blankr_core::theme::Appearance;
 use blankr_store::Sort;
 use blankr_ui::mac::{Backdrop, IconButton, Style, font, label, mtm, ns, rect, reduce_transparency};
@@ -18,8 +19,22 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSBundle, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSSize, NSURL};
 
 use super::app::{App, Shortcut};
+use super::permissions::{Accessibility, Watch};
 use super::system::{self, LoginState};
 use super::window::WIDTH;
+
+thread_local! {
+    /// Alive only while this page says it is waiting for the Accessibility permission.
+    static ACCESSIBILITY_WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+}
+
+/// Keeps the page up to date while it is waiting for the permission, and stops when not.
+fn watch_accessibility(waiting: bool) {
+    let watch = waiting.then(|| Accessibility::watch(|_| super::with(|app| app.refresh_settings()).unwrap_or(())));
+    // The old guard (if any) is dropped here, outside the borrow of the cell's value.
+    let old = ACCESSIBILITY_WATCH.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), watch));
+    drop(old);
+}
 
 const LEFT: f64 = 18.0;
 const INNER: f64 = WIDTH - 2.0 * LEFT;
@@ -39,6 +54,7 @@ const QUIT: isize = 12;
 const LOGIN_SETTINGS: isize = 13;
 const ACCESSIBILITY: isize = 14;
 const PRIVACY: isize = 15;
+const ALREADY_ON: isize = 18;
 const TRANSPARENCY: isize = 16;
 const THEME: isize = 17;
 const SIZE: isize = 20;
@@ -427,9 +443,16 @@ impl SettingsView {
         let order = ORDERS.iter().position(|(s, _)| *s == settings.sort).unwrap_or(0);
         c.popup(ORDER, "Order by", &ORDERS.iter().map(|(_, n)| *n).collect::<Vec<_>>(), order);
         c.checkbox(PASTE, "Paste straight away after choosing", settings.paste_automatically);
-        if settings.paste_automatically && !system::accessibility_trusted(false) {
-            c.note(&format!("Pasting needs the Accessibility permission. Until then, choosing only copies. If {} is already listed after an update, remove it and add it again.", product().panel_program), &orange);
-            c.buttons(&[(ACCESSIBILITY, "Open Accessibility Settings")]);
+        let waiting = settings.paste_automatically && Accessibility::status() == Status::NotGranted;
+        watch_accessibility(waiting);
+        if waiting {
+            let what = "Pasting needs the Accessibility permission. Until then, choosing only copies.";
+            c.note(&Accessibility::explain(what), &orange);
+            if Accessibility::help() == Help::Allow {
+                c.buttons(&[(ACCESSIBILITY, "Open Accessibility Settings"), (ALREADY_ON, "It\u{2019}s already on")]);
+            } else {
+                c.buttons(&[(ACCESSIBILITY, "Open Accessibility Settings")]);
+            }
         }
 
         c.heading("Privacy");
@@ -526,7 +549,7 @@ impl SettingsView {
             PASTE => {
                 app.change_settings(|s| s.paste_automatically = on);
                 if on {
-                    system::accessibility_trusted(true);
+                    Accessibility::request_once();
                 }
             }
             SENSITIVE => app.change_settings(|s| s.skip_sensitive = on),
@@ -556,7 +579,8 @@ impl SettingsView {
             }
             QUIT => return app.quit(),
             LOGIN_SETTINGS => system::open_login_settings(),
-            ACCESSIBILITY => system::open_accessibility_settings(),
+            ACCESSIBILITY => Accessibility::open_settings(),
+            ALREADY_ON => Accessibility::say_already_on(),
             PRIVACY => system::open_privacy_settings(),
             _ => {}
         }

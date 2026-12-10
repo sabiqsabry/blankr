@@ -13,6 +13,7 @@ mod monitor;
 mod notes;
 mod other;
 mod page;
+mod permissions;
 mod recorder;
 mod settings;
 mod slider;

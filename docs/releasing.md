@@ -50,7 +50,12 @@ If the panel or shared code changed, buddi must get it too: after releasing here
 
 ## Signing
 
-Builds are signed ad hoc on macOS and not signed on Windows, so each system warns on first launch (see the README).
+On macOS, releases are signed with our own self-signed certificate, `blankr. code signing` (the same one for blankr. and buddi). Windows builds are not signed. Neither makes the system trust the download, so each still warns on first launch (see the README). The certificate does one thing: macOS keeps permissions such as Accessibility across updates ([signing](signing.md)).
+
+- **Secrets.** `MACOS_SIGNING_P12` (the `.p12` file in base64) and `MACOS_SIGNING_PASSWORD`, set in both repositories. **CI** uses them for the universal app, and **Release** passes them on to it. Without them (a fork, say) the build is signed ad hoc, with a warning; **do not publish such a release**. **Verify release** warns when a download is not signed with a certificate.
+- **Key backup.** The key is in `~/blankr-signing` on the owner's Mac (`blankr-signing.p12` and `blankr-signing.password`) and in that Mac's login keychain. GitHub secrets cannot be read back. Keep a copy of the folder somewhere safe and off this Mac, and never commit it.
+- **First update.** People coming from an ad-hoc release must turn the app off and on again in Accessibility once; say so in that release's notes. Later updates keep the permission.
+- **Changing the certificate** (lost key, leak, or a move to Developer ID): macOS sees a new app, so everyone has that one-time step again. Make the new one, replace both secrets in both repositories, and say so in the release notes.
 
 | To remove the warning | Needs | Where it goes |
 |---|---|---|

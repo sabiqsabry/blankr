@@ -226,6 +226,17 @@ pub fn advice(failures: &[Failure], os: Os, program: &str) -> (Vec<String>, Vec<
             ),
         });
     }
+    let apps = count(&|r| *r == Reason::AppManagement);
+    if apps > 0 {
+        fixes.push(FixNote {
+            fix: Fix::AppManagement,
+            count: apps,
+            why: format!(
+                "macOS only lets an app you allow change other developers' apps, even with your password. {} of these. Turn on App Management for {program} in System Settings > Privacy & Security, then try again.",
+                if apps == 1 { "1".to_owned() } else { apps.to_string() }
+            ),
+        });
+    }
     let admin = count(&|r| *r == Reason::NeedsAdmin);
     if admin > 0 {
         match os {
@@ -242,6 +253,18 @@ pub fn advice(failures: &[Failure], os: Os, program: &str) -> (Vec<String>, Vec<
                 if admin == 1 { "1 needs".to_owned() } else { format!("{admin} need") }
             )),
         }
+    }
+    let locked = count(&|r| *r == Reason::Locked);
+    if locked > 0 && os == Os::Mac {
+        fixes.push(FixNote {
+            fix: Fix::Unlock,
+            count: locked,
+            why: format!(
+                "{} locked with a flag its owner set (not by macOS). You can unlock and remove {}, confirming each one.",
+                if locked == 1 { "1 is".to_owned() } else { format!("{locked} are") },
+                if locked == 1 { "it" } else { "them" }
+            ),
+        });
     }
     let system = count(&|r| *r == Reason::SystemProtected);
     if system > 0 {
@@ -548,5 +571,35 @@ mod tests {
         locked.selected = false;
         let (_, text) = confirm_apps(&[found("Foo.app", 10, Class::App, true), locked], "Trash");
         assert!(!text.contains("password"));
+    }
+
+    #[test]
+    fn advice_names_app_management_and_the_unlock_and_keeps_the_order() {
+        let fail = |reason: Reason| Failure {
+            path: PathBuf::from("/Applications/Foo.app"),
+            reason,
+            size: 1,
+            action: Action::Trash,
+        };
+        let all = [
+            fail(Reason::Locked),
+            fail(Reason::NeedsAdmin),
+            fail(Reason::AppManagement),
+            fail(Reason::Privacy),
+            fail(Reason::SystemProtected),
+        ];
+        let (notes, fixes) = advice(&all, Os::Mac, "blankr. helper");
+        assert_eq!(
+            fixes.iter().map(|f| f.fix).collect::<Vec<_>>(),
+            [Fix::FullDiskAccess, Fix::AppManagement, Fix::Password, Fix::Unlock]
+        );
+        let app = fixes.iter().find(|f| f.fix == Fix::AppManagement).unwrap();
+        assert!(app.why.contains("blankr. helper") && app.why.contains("App Management"));
+        assert!(fixes.iter().find(|f| f.fix == Fix::Unlock).unwrap().why.contains("confirming each one"));
+        assert_eq!(notes.len(), 1, "only the system protected item is a plain note: {notes:?}");
+        // A locked or privacy item is never summed up as "all done".
+        let outcome = Outcome { failed: vec![fail(Reason::Locked)], ..Outcome::default() };
+        let s = summarize(&outcome, 1, "Trash", Os::Mac, "blankr. helper", &[]);
+        assert!(s.headline.contains("Nothing was removed") && s.remaining[0].text.contains("locked"));
     }
 }

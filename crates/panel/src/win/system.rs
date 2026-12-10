@@ -7,6 +7,8 @@ use std::path::Path;
 use std::process::Command;
 
 use blankr_ui::product;
+
+use super::permissions::Blocked;
 use blankr_ui::win::windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use blankr_ui::win::windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use blankr_ui::win::windows::Win32::Storage::FileSystem::{
@@ -264,12 +266,17 @@ fn is_elevated(window: HWND) -> bool {
     }
 }
 
-/// The window a paste would go to, if one can receive it.
-pub fn paste_target() -> Option<HWND> {
+/// The window a paste would go to. `Ok(None)`: there is none, so the text is only copied.
+/// `Err`: there is one, but Windows would not let this program type into it.
+pub fn paste_target() -> Result<Option<HWND>, Blocked> {
     let window = HWND(LAST.with(Cell::get) as *mut _);
     // SAFETY: a query.
     let alive = !window.is_invalid() && unsafe { IsWindow(Some(window)).as_bool() };
-    (alive && !is_elevated(window)).then_some(window)
+    match (alive, alive && is_elevated(window)) {
+        (false, _) => Ok(None),
+        (true, true) => Err(Blocked::PasteIntoAdministrator),
+        (true, false) => Ok(Some(window)),
+    }
 }
 
 pub fn bring_forward(window: HWND) {
@@ -287,7 +294,7 @@ fn key(code: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 }
 
 /// Presses Ctrl+V in whichever program has the keyboard.
-pub fn paste() {
+pub fn paste() -> Result<(), Blocked> {
     let mut inputs = Vec::new();
     // Keys still held from choosing the entry would change what Ctrl+V means.
     for held in [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
@@ -303,9 +310,9 @@ pub fn paste() {
         key(VK_CONTROL, KEYEVENTF_KEYUP),
     ]);
     // SAFETY: well-formed keyboard input.
-    unsafe {
-        SendInput(&inputs, size_of::<INPUT>() as i32);
-    }
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    // Fewer than asked: Windows blocked them (a program with more rights is in front).
+    if sent as usize == inputs.len() { Ok(()) } else { Err(Blocked::PasteRefused) }
 }
 
 // Opening things

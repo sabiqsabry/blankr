@@ -125,7 +125,7 @@ Everything stays on your computer. blankr. makes no network connections of its o
 | Cleaning Mode | Needs **Accessibility** permission. Cannot block the power / Touch ID button; some trackpad gestures may still work; no way to switch off a Touch Bar | Cannot block Ctrl+Alt+Del, Win+L, the power button or keys handled by the keyboard itself |
 | Keep Awake | Closing the lid or choosing Sleep still sleeps | The same; on some laptops running on battery, Windows ends the request about five minutes after its sleep timeout |
 
-Because builds are signed ad hoc, macOS may ask for the Accessibility, Screen Recording and Microphone permissions again after an update. If a permission looks switched on but doesn't work, remove the entry in System Settings and add it again.
+Releases are signed with the project's own certificate (not an Apple Developer ID), so macOS keeps the permissions you grant across updates. Updating from 2.1 or earlier, turn the entry off and on once in System Settings, or remove it and add it again.
 
 ## Build from source
 

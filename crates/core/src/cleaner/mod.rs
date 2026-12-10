@@ -22,7 +22,7 @@ pub mod winelevate;
 #[cfg(test)]
 mod testing;
 
-pub use access::{Access, DirReader, DiskReader, Fix, Os, Reason, full_disk_access};
+pub use access::{Access, DirReader, DiskReader, Fix, Os, Reason, full_disk_access, has_macl};
 pub use clutter::{
     Category, CategoryResult, Context, Item, RunningApp, Scan, Tick, Totals, scan_mac, scan_mac_only, scan_windows,
     share, unique_ids,
@@ -30,10 +30,11 @@ pub use clutter::{
 #[cfg(target_os = "macos")]
 pub use elevate::AdminElevator;
 pub use elevate::{
-    ElevationError, Elevator, Move, Plan, ROOT_SCRIPT, Refused, applescript, escalate, parse_failure, parse_report,
-    plan, trash_name,
+    ElevatedItem, ElevationError, Elevator, ItemReport, Move, Plan, ROOT_SCRIPT, Refused, Verdict, app_is_running,
+    applescript, escalate, parse_failure, parse_items, parse_report, plan, plan_items, reason_after_password,
+    reports_from_refused, trash_name,
 };
-pub use flow::{Phase, authenticate, clean};
+pub use flow::{Phase, authenticate, clean, unlock_and_clean};
 pub use pending::{FILE_NAME as PENDING_FILE, Pending, waiting_text};
 pub use places::{AppIdentity, Class, Location, bundle_id_of_entry, mac_places, mac_system_places, windows_places};
 pub use remove::{Done, Failure, Outcome, RemoveError, Remover, Request, run};

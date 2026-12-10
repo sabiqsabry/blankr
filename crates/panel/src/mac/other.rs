@@ -66,7 +66,7 @@ define_class!(
         #[unsafe(method(blankrToolFix:))]
         fn fix(&self, sender: &NSButton) {
             if sender.tag() == Fix::Accessibility as isize {
-                super::system::open_accessibility_settings();
+                super::permissions::Accessibility::open_settings();
             }
         }
     }
