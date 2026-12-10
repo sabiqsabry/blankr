@@ -331,10 +331,11 @@ mod tests {
         let policy = Policy::mac(&home, None, &["Mine"]).unwrap();
         let (found, skipped) = find_leftovers(&policy, &mac_places(&home), &app(), &AtomicBool::new(false));
         assert!(skipped.is_empty());
-        // Containers are not offered without Full Disk Access (a Mac rule).
+        // Containers are not offered without Full Disk Access (a rule of the Mac policy
+        // built here, whichever system runs the test).
         let private = found.iter().filter(|f| f.private).count();
         assert!(found.iter().filter(|f| f.private).all(|f| !f.selected && f.size == 0));
-        assert_eq!(private, if cfg!(windows) { 0 } else { 2 });
+        assert_eq!(private, 2);
         let names: Vec<(&str, Class)> = found.iter().map(|f| (f.name.as_str(), f.class)).collect();
         let has = |n: &str| names.iter().any(|(name, _)| *name == n);
         for expected in [
