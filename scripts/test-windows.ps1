@@ -756,9 +756,14 @@ try {
             Check (Wait-For { (Query "clipboard.db" "select count(*) from items") -eq "5" }) "and something after it"
 
             Panel-Send "testKey" "27,0"
-            [Native]::SetForegroundWindow($target.Handle) | Out-Null
-            $field.Focus() | Out-Null
+            # A real click, as a person would: a script in the background may not take the front.
+            $target.TopMost = $true
+            Rest 0.3
+            $inField = $field.PointToScreen([System.Drawing.Point]::new(140, 12))
+            [Native]::Click($inField.X, $inField.Y) | Out-Null
             Rest 0.5
+            $target.TopMost = $false
+            Check (([Native]::GetForegroundWindow() -eq $target.Handle) -and $field.Focused) "the field to paste into is in front"
             Panel-Send "showPanel" "clipboard"
             Rest 1
             $list = Parts $window | Where-Object { $_.Class -eq "ListBox" } | Select-Object -First 1

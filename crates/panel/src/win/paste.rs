@@ -68,7 +68,8 @@ thread_local! {
     static ATTEMPT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// The taskbar and its flyouts, which come forward when the tray icon is used.
+/// The taskbar and its flyouts, which come forward when the tray icon is used, and the
+/// desktop, which has nowhere to paste.
 fn is_taskbar(window: HWND) -> bool {
     let mut class = [0u16; 64];
     // SAFETY: a buffer of the length passed.
@@ -80,6 +81,8 @@ fn is_taskbar(window: HWND) -> bool {
             | "NotifyIconOverflowWindow"
             | "TopLevelWindowForOverflowXamlIsland"
             | "#32768"
+            | "Progman"
+            | "WorkerW"
     )
 }
 
