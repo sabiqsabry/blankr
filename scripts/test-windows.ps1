@@ -1107,7 +1107,8 @@ try {
             if ($RecorderTool) {
                 $seen = Frame-Color $video 2 0.03 0.03
                 Check ($seen -eq "red") "the top of the screen is at the top of the video ($seen)"
-                $seen = Frame-Color $video 2 0.03 0.97
+                # Above the taskbar, which now and then comes back over the backdrop.
+                $seen = Frame-Color $video 2 0.03 0.88
                 Check ($seen -eq "blue") "and the bottom at the bottom ($seen)"
                 $x = ($bar.X + $bar.Width * 0.12) / $screen.Width
                 $y = ($bar.Y + $bar.Height / 2) / $screen.Height
