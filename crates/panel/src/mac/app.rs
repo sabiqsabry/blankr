@@ -273,7 +273,12 @@ impl App {
     pub fn launch(delegate: &Delegate) -> Option<App> {
         let prefs = Prefs::shared();
         if another_instance() {
-            post(messages::SHOW_PANEL, &requested_tab().unwrap_or_default());
+            // A panel that belongs to an editor is started a second time by its login item
+            // or the editor, which must not open it unless they ask to. A person opening a
+            // panel that stands alone wants to see it.
+            if requested_tab().is_some() || !product().has_editor {
+                post(messages::SHOW_PANEL, &requested_tab().unwrap_or_default());
+            }
             return None;
         }
         // Started at login after being switched off in the editor: tidy up and leave.
