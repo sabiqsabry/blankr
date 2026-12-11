@@ -757,11 +757,15 @@ try {
             $field.Focus() | Out-Null
             Rest 0.5
             Panel-Send "showPanel" "clipboard"
+            Rest 1
             $list = Parts $window | Where-Object { $_.Class -eq "ListBox" } | Select-Object -First 1
+            Check ([bool] $list) "the panel is open with its list (visible $([Native]::IsWindowVisible($window)))"
             Raise $window
             # The second row: the text to paste.
             $s = Scale $window
-            [Native]::Click([int](($list.Area.Left + $list.Area.Right) / 2), [int]($list.Area.Top + 62 * $s)) | Out-Null
+            $x = [int](($list.Area.Left + $list.Area.Right) / 2); $y = [int]($list.Area.Top + 62 * $s)
+            Note "paste: clicking $x,$y on a window of class $([Native]::ClassAt($x, $y)), list $($list.Area.Left),$($list.Area.Top)-$($list.Area.Right),$($list.Area.Bottom)"
+            [Native]::Click($x, $y) | Out-Null
             Check (Wait-For { $field.Text -eq "pasted by the smoke test" } 6) `
                 "a click on an entry pastes it into the field that had the cursor (got '$($field.Text)')"
             if ($field.Text -ne "pasted by the smoke test") {
