@@ -734,6 +734,9 @@ try {
     try {
         Write-Host "Pasting from Clipboard History"
         # A window of the test's own with the cursor in the second of two fields.
+        # The runner's own terminal sits on top and would take the click meant for the panel.
+        $terminal = Window "CASCADIA_HOSTING_WINDOW_CLASS"
+        if ($terminal -ne [IntPtr]::Zero) { [Native]::ShowWindow($terminal, 6) | Out-Null; Rest 0.5 }
         $target = [System.Windows.Forms.Form]::new()
         try {
             $target.StartPosition = "Manual"
@@ -764,7 +767,7 @@ try {
             # The second row: the text to paste.
             $s = Scale $window
             $x = [int](($list.Area.Left + $list.Area.Right) / 2); $y = [int]($list.Area.Top + 62 * $s)
-            Note "paste: clicking $x,$y on a window of class $([Native]::ClassAt($x, $y)), list $($list.Area.Left),$($list.Area.Top)-$($list.Area.Right),$($list.Area.Bottom)"
+            Check ([Native]::ClassAt($x, $y) -eq "Blankr.Panel") "the click will land on the panel (on $([Native]::ClassAt($x, $y)))"
             [Native]::Click($x, $y) | Out-Null
             Check (Wait-For { $field.Text -eq "pasted by the smoke test" } 6) `
                 "a click on an entry pastes it into the field that had the cursor (got '$($field.Text)')"
